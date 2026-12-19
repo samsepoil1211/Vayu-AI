@@ -1,0 +1,6 @@
+{
+  "name": "Vayu",
+  "description": "Windows 10+ bilingual voice AI desktop agent source generator and live minimal-black UI preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,11 @@
+{
+  "disabled": [],
+  "require_confirmation": [
+    "delete_path",
+    "empty_recycle_bin",
+    "shutdown_pc",
+    "restart_pc",
+    "close_app"
+  ],
+  "description_overrides": {}
+}

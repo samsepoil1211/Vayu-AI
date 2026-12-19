@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-py/
+build-py/
+models/
+__pycache__/
+*.pyc
+*.spec
+.env
+secrets.dat

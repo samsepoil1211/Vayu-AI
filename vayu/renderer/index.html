@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ws://127.0.0.1:*; media-src 'self' blob:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Vayu</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <canvas id="galaxy" aria-hidden="true"></canvas>
+
+    <!-- Minimal Voice-Only Shell -->
+    <header class="topbar drag-region">
+      <div class="brand no-drag">
+        <button class="chip-revoke" id="btnLangToggle" title="Toggle Hinglish / English">HI/EN</button>
+        <span class="brand-dot" id="stateDot"></span>
+        <span class="brand-name">VAYU</span>
+        <span class="persona-label" id="personaLabel">—</span>
+        <span class="status-chip" id="fullAccessChip">Full access: OFF</span>
+        <button class="chip-revoke hidden" id="btnQuickRevoke" title="Revoke elevated access">Revoke</button>
+        <span class="status-chip" id="warmChip">Brain: Standby</span>
+        <span class="tool-count-label" id="toolCountLabel"></span>
+      </div>
+      <div class="top-actions no-drag">
+        <button class="dock-btn stop-btn compact-stop" id="btnStop" aria-label="Rok do — Stop immediately">Rok do</button>
+        <button class="ghost-btn" id="btnMute" aria-label="Toggle microphone mute"><span id="micLabel">Enable Mic</span></button>
+        <span class="divider"></span>
+        <button class="win-btn" id="winMin" aria-label="Minimize">—</button>
+        <button class="win-btn" id="winMax" aria-label="Maximize">□</button>
+        <button class="win-btn win-close" id="winClose" aria-label="Close">×</button>
+      </div>
+    </header>
+
+    <div class="notice-banner hidden" id="noticeBanner" role="status"></div>
+    <div class="model-banner hidden" id="progressBanner">
+      <span id="progressText">Preparing…</span>
+      <div class="progress-track"><div class="progress-fill" id="progressBar"></div></div>
+    </div>
+
+    <div class="voice-shell">
+      <!-- Left Sidebar: Read-Only Voice History + Memory + Settings + Persona Switcher -->
+      <aside class="sidebar" aria-label="Voice history and navigation">
+        <div class="side-section-title">Voice History (Read-only)</div>
+        <div id="sessionList" class="session-list">
+          <div class="brain-desc">Voice conversations will appear here by date.</div>
+        </div>
+
+        <div class="side-nav">
+          <button class="ghost-btn side-btn" id="btnMemory">Memory</button>
+          <button class="ghost-btn side-btn" id="btnHabits">Mere habits</button>
+          <button class="ghost-btn side-btn" id="btnTodayLog">Aaj kya kiya</button>
+          <button class="ghost-btn side-btn" id="btnScan">PC Scan</button>
+          <button class="ghost-btn side-btn" id="btnCalib">Calibration</button>
+          <button class="ghost-btn side-btn" id="btnSettings">Settings</button>
+        </div>
+
+        <div class="side-section-title">Personas</div>
+        <div id="personaList" class="persona-side-list"></div>
+      </aside>
+
+      <!-- Center: Presence Orb + Live Subtitle + Agents At Work + Action Timeline -->
+      <main class="main-stage">
+        <section class="orb-header">
+          <div class="voice-orb-wrap" id="voiceOrbWrap">
+            <canvas id="voiceOrb" class="voice-orb-canvas" aria-label="Voice-reactive orb visual"></canvas>
+          </div>
+          <div class="orb-badge" id="voiceState">Standby · Voice Only</div>
+          <div class="persona-sub" id="personaSub">Loading runtime config</div>
+          <div class="subtitle-bar" aria-live="polite">
+            <span class="sub-user" id="subUser"></span>
+            <span class="provider-badge hidden" id="providerBadge"></span>
+            <p class="sub-agent" id="subAgent">Say "Hey Jarvis", "Hey Friday", "Hey Ultron", "Hey Venom", or "Hey Vayu".</p>
+          </div>
+        </section>
+
+        <section class="agents-section" aria-label="Agents at work">
+          <div class="side-section-title">Agents at Work</div>
+          <div id="agentCards" class="agent-grid">
+            <div class="agent-card idle">
+              <div class="brain-card-head">
+                <strong>Idle · Voice Listener Ready</strong>
+                <span class="status-chip">waiting</span>
+              </div>
+              <p class="brain-desc">No active background task. Speak a command in Hinglish or English.</p>
+            </div>
+          </div>
+
+          <div class="side-section-title">Recent Actions Timeline</div>
+          <div id="actionTimeline" class="timeline-box">
+            <div class="brain-desc">Verified actions will stream here in real time.</div>
+          </div>
+        </section>
+
+        <!-- Bottom Strip: Tasks · Recent Files · Live System Monitor -->
+        <footer class="bottom-strip" aria-label="System monitor and tasks">
+          <div class="strip-cell">
+            <span class="strip-label">Tasks</span>
+            <strong id="stripTasks">0 active</strong>
+          </div>
+          <div class="strip-cell">
+            <span class="strip-label">Recent Files</span>
+            <strong id="stripFiles">None yet</strong>
+          </div>
+          <div class="strip-cell">
+            <span class="strip-label">System Monitor</span>
+            <strong id="stripSys">Waiting for live scan…</strong>
+          </div>
+          <div class="strip-cell">
+            <span class="strip-label">Mic</span>
+            <strong id="micChip">Muted</strong>
+          </div>
+        </footer>
+      </main>
+    </div>
+
+    <!-- Transcript Viewer Modal (Read-only) -->
+    <div class="modal-backdrop hidden" id="transcriptModal" role="dialog" aria-modal="true" aria-label="Voice transcript">
+      <div class="modal-card">
+        <h3 id="trTitle">Voice Session</h3>
+        <pre id="trBody"></pre>
+        <div class="modal-actions">
+          <button class="ghost-btn" data-close="transcriptModal">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 12-Step First-Run Onboarding (Voice-only; only API key inputs in Step 9) -->
+    <div class="modal-backdrop hidden" id="onboardModal" role="dialog" aria-modal="true" aria-label="First-run onboarding">
+      <div class="onboard-card">
+        <div id="obStageBody"></div>
+        <p class="ob-sub" id="obSubLine"></p>
+        <div class="ob-dots" id="obDots"></div>
+      </div>
+    </div>
+
+    <!-- Memory & Mere Habits Drawer (voice controlled) -->
+    <aside class="drawer hidden" id="memoryDrawer" aria-label="Memory and Mere habits panel">
+      <div class="drawer-head">
+        <h2>Memory &amp; Mere Habits</h2>
+        <button class="win-btn" data-close="memoryDrawer">×</button>
+      </div>
+      <div class="card-actions">
+        <button class="small-btn" id="btnTabMemory">Memories</button>
+        <button class="small-btn" id="btnTabHabits">Mere habits</button>
+      </div>
+      <div id="memoryPane">
+        <p class="drawer-note">Save by voice only: say &ldquo;yeh yaad rakhna …&rdquo; or &ldquo;yeh bhool jao …&rdquo;.</p>
+        <div class="card-actions">
+          <button class="small-btn" id="btnExportMem">Export JSON</button>
+          <button class="small-btn" id="btnResetPersonaLayer">Reset persona</button>
+          <button class="small-btn danger-outline" id="btnWipeMem">Wipe all</button>
+        </div>
+        <div id="memGraphSliders" class="brain-desc"></div>
+        <div id="memGraphList" class="scan-body"></div>
+      </div>
+      <div id="habitsPane" class="hidden">
+        <p class="drawer-note">Voice commands: &ldquo;meri aadatein dikhao&rdquo;, &ldquo;yeh aadat bhool jao&rdquo;, &ldquo;habit learning band karo&rdquo;, &ldquo;sab kuch clear karo&rdquo;.</p>
+        <div class="card-actions">
+          <button class="small-btn" id="btnExportHabits">Export JSON</button>
+          <button class="small-btn danger-outline" id="btnWipeHabits">Wipe all</button>
+        </div>
+        <div id="habitsStatusLine" class="brain-desc"></div>
+        <div id="habitsList" class="scan-body"></div>
+      </div>
+    </aside>
+
+    <!-- Non-blocking Habit Suggestion Banner -->
+    <div class="notice-banner hidden" id="habitSuggestionBanner" role="dialog" aria-label="Habit suggestion">
+      <span id="habitSuggestionText"></span>
+      <div class="card-actions" style="justify-content:center;margin-top:8px;">
+        <button class="small-btn" id="btnHabitSugYes">Haan</button>
+        <button class="small-btn danger-outline" id="btnHabitSugNo">Nahi</button>
+      </div>
+    </div>
+
+    <!-- Action Log Drawer (Aaj kya kiya) -->
+    <aside class="drawer hidden" id="logDrawer" aria-label="Action log">
+      <div class="drawer-head">
+        <h2>Aaj kya kiya</h2>
+        <button class="win-btn" data-close="logDrawer">×</button>
+      </div>
+      <div id="todayLogBody" class="scan-body">No actions logged yet today.</div>
+    </aside>
+
+    <!-- Calibration Drawer -->
+    <aside class="drawer hidden" id="calibDrawer" aria-label="Calibration panel">
+      <div class="drawer-head">
+        <h2>Calibration</h2>
+        <button class="win-btn" data-close="calibDrawer">×</button>
+      </div>
+      <p class="drawer-note">Live hardware diagnostics run directly on this PC.</p>
+      <div class="calib-list">
+        <div class="calib-item"><div><strong>Haath</strong><span>Apps & window control</span></div><button class="small-btn" data-run="haath">Run</button><div class="calib-result" id="res-haath"></div></div>
+        <div class="calib-item"><div><strong>Aankhen</strong><span>Files & screenshot vision</span></div><button class="small-btn" data-run="aankhen">Run</button><div class="calib-result" id="res-aankhen"></div></div>
+        <div class="calib-item"><div><strong>Awaaz</strong><span>Voice output & speaker level</span></div><button class="small-btn" data-run="awaaz">Run</button><div class="calib-result" id="res-awaaz"></div></div>
+        <div class="calib-item"><div><strong>Kaan</strong><span>Microphone live level probe</span></div><button class="small-btn" data-run="kaan">Run</button><div class="calib-result" id="res-kaan"></div></div>
+        <div class="calib-item"><div><strong>Roshni</strong><span>Display brightness dim & restore</span></div><button class="small-btn" data-run="roshni">Run</button><div class="calib-result" id="res-roshni"></div></div>
+      </div>
+      <button class="dock-btn full-btn" id="btnRunAll">Run all 5 tests</button>
+    </aside>
+
+    <!-- Scan Drawer -->
+    <aside class="drawer hidden" id="scanDrawer" aria-label="PC Scan panel">
+      <div class="drawer-head">
+        <h2>PC Scan & Tools</h2>
+        <button class="win-btn" data-close="scanDrawer">×</button>
+      </div>
+      <button class="small-btn" id="btnRescan">Re-scan PC</button>
+      <div class="scan-body" id="scanBody">Waiting for runtime scan…</div>
+    </aside>
+
+    <!-- Settings Drawer (Only API Key boxes + Second-Factor PIN Pad allowed as typed inputs) -->
+    <aside class="drawer hidden" id="settingsDrawer" aria-label="Settings panel">
+      <div class="drawer-head">
+        <h2>Settings</h2>
+        <button class="win-btn" data-close="settingsDrawer">×</button>
+      </div>
+
+      <label class="field"><span>Active persona</span><select id="selPersona"></select></label>
+      <label class="field"><span>Default persona on launch</span><select id="selDefaultPersona"></select></label>
+      <label class="field">
+        <span>Primary brain routing</span>
+        <select id="selBrain">
+          <option value="auto">Auto (Gemini Live voice + Claude reasoning)</option>
+          <option value="gemini">Gemini API</option>
+          <option value="claude">Claude API</option>
+          <option value="claude_code" id="optClaudeCode" class="hidden">Claude Code CLI</option>
+        </select>
+      </label>
+
+      <div class="field-box">
+        <div class="brain-card-head">
+          <strong>Full system access (voice only)</strong>
+          <small id="stAccessLabel">OFF</small>
+        </div>
+        <p class="brain-desc">Give full system access? Acts only on direct owner voice commands. Say &ldquo;access band karo&rdquo; to revoke.</p>
+        <div class="card-actions">
+          <button class="small-btn" id="btnStGrantAccess">Grant</button>
+          <button class="small-btn danger-outline" id="btnStRevokeAccess">Revoke</button>
+        </div>
+        <label class="check-row">
+          <input type="checkbox" id="chkConfirmIrrev" checked />
+          <span>Confirm irreversible actions (delete, format, registry, install/uninstall)</span>
+        </label>
+      </div>
+
+      <div class="field-box">
+        <div class="brain-card-head">
+          <strong>Owner voice recognition</strong>
+          <small id="stVoiceStatus">Not enrolled</small>
+        </div>
+        <label class="field">
+          <span>Strictness: <strong id="strictVal">0.76</strong></span>
+          <input id="rngStrictness" type="range" min="0.50" max="0.95" step="0.01" value="0.76" />
+        </label>
+        <div class="card-actions">
+          <button class="small-btn" id="btnEnrollVoice">Enroll / Re-enroll (3 samples)</button>
+        </div>
+        <div class="test-out" id="enrollMsg"></div>
+        <div class="card-actions">
+          <button class="small-btn" id="btnOpenPinPad">Second-factor PIN pad</button>
+        </div>
+      </div>
+
+      <div class="field-box">
+        <div class="brain-card-head"><strong>Gemini API Key</strong><small id="statusGeminiKey">Not set</small></div>
+        <input id="inpGeminiKey" type="password" placeholder="Add or replace key (safeStorage)" autocomplete="off" />
+        <div class="card-actions">
+          <button class="small-btn" data-save-key="gemini_key" data-src="inpGeminiKey">Save</button>
+          <button class="small-btn" data-test="gemini" data-src="inpGeminiKey">Test</button>
+          <button class="small-btn danger-outline" data-remove-key="gemini_key">Remove</button>
+        </div>
+        <div class="test-out" id="stTestGemini"></div>
+      </div>
+
+      <div class="field-box">
+        <div class="brain-card-head"><strong>Claude API Key</strong><small id="statusClaudeKey">Not set</small></div>
+        <input id="inpClaudeKey" type="password" placeholder="Add or replace key (safeStorage)" autocomplete="off" />
+        <div class="card-actions">
+          <button class="small-btn" data-save-key="claude_key" data-src="inpClaudeKey">Save</button>
+          <button class="small-btn" data-test="claude" data-src="inpClaudeKey">Test</button>
+          <button class="small-btn danger-outline" data-remove-key="claude_key">Remove</button>
+        </div>
+        <div class="test-out" id="stTestClaude"></div>
+      </div>
+
+      <div class="field-box hidden" id="stClaudeCodeBox">
+        <div class="brain-card-head"><strong>Claude Code CLI</strong><small>Detected on PATH</small></div>
+        <div class="card-actions"><button class="small-btn" data-test="claude_code">Test connection</button></div>
+        <div class="test-out" id="stTestClaudeCode"></div>
+      </div>
+
+      <div class="field-box">
+        <div class="brain-card-head"><strong>Usage pattern learning (local only)</strong><small id="stHabitState">OFF</small></div>
+        <label class="check-row"><input type="checkbox" id="chkHabitLearning" /><span>Main tumhare PC use karne ke tareeke se seekhun? (default OFF)</span></label>
+        <label class="check-row"><input type="checkbox" id="chkHabitAutoOpen" /><span>Auto-open routines (pre-open app with announcement)</span></label>
+        <label class="field"><span>Max habit suggestions/day</span><input id="inpHabitMaxSug" type="number" min="0" max="10" value="2" /></label>
+        <p class="brain-desc" id="stHabitDisclosure"></p>
+        <div class="brain-desc">Custom exclusions: <span id="stHabitExclusions">default only</span></div>
+        <div class="card-actions">
+          <button class="small-btn" id="btnAddExcl">Add exclusion</button>
+          <button class="small-btn" id="btnOpenHabitsFromSt">Mere habits</button>
+        </div>
+      </div>
+
+      <div class="field-box">
+        <div class="brain-card-head"><strong>Follow-ups</strong><small id="stFollowupInfo">0/3 today</small></div>
+        <label class="check-row"><input type="checkbox" id="chkFollowups" checked /><span>Gentle proactive check-ins</span></label>
+        <label class="check-row"><input type="checkbox" id="chkDnd" /><span>Do Not Disturb</span></label>
+        <div class="card-actions"><button class="small-btn" id="btnAbhiNahi" type="button">Abhi nahi (pause today)</button></div>
+      </div>
+
+      <div class="field">
+        <span>First-run models (VAD + Speaker)</span>
+        <div class="row-inline"><small id="vadStatus">Checking…</small><button class="small-btn" id="btnDownloadModel" type="button">Download</button></div>
+      </div>
+      <div class="field">
+        <span>Runtime configs (personas/, config/)</span>
+        <div class="row-inline"><small id="cfgInfo">Wake word: —</small><button class="small-btn" id="btnReloadConfig" type="button">Reload</button></div>
+      </div>
+
+      <button class="dock-btn full-btn" id="btnSaveSettings">Save Preferences</button>
+      <p class="drawer-note" id="settingsMsg"></p>
+    </aside>
+
+    <!-- Second-Factor PIN Pad Modal (Only appears when needed) -->
+    <div class="modal-backdrop hidden" id="pinModal" role="dialog" aria-modal="true" aria-label="Second factor PIN">
+      <div class="modal-card">
+        <h3>Second-Factor PIN</h3>
+        <input id="inpPin" type="password" inputmode="numeric" maxlength="8" placeholder="4-8 digit PIN" />
+        <div class="test-out" id="pinMsg"></div>
+        <div class="modal-actions">
+          <button class="ghost-btn" data-close="pinModal">Cancel</button>
+          <button class="small-btn" id="btnSetPin">Save PIN</button>
+          <button class="dock-btn mic-btn" id="btnUnlockPin">Unlock</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Destructive Confirmation Modal -->
+    <div class="modal-backdrop hidden" id="confirmModal" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <h3>Confirmation required</h3>
+        <p id="confirmTitle"></p>
+        <pre id="confirmArgs"></pre>
+        <div class="modal-actions">
+          <button class="ghost-btn" id="btnConfirmNo">Cancel</button>
+          <button class="dock-btn stop-btn" id="btnConfirmYes">Yes, Approve</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="galaxy.js"></script>
+    <script src="voice_orb.js"></script>
+    <script src="audio.js"></script>
+    <script src="onboarding.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

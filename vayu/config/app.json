@@ -1,0 +1,51 @@
+{
+  "wake_word": "vayu",
+  "default_brain": "auto",
+  "default_persona": "jarvis",
+  "reconnect": {
+    "max_attempts": 10,
+    "base_delay_ms": 1000,
+    "max_delay_ms": 15000,
+    "session_renew_sec": 540
+  },
+  "canvas": {
+    "target_fps": 60,
+    "min_fps_before_step_down": 45,
+    "weak_ram_gb": 8,
+    "weak_cores": 4,
+    "budgets": {
+      "low": 90,
+      "balanced": 180,
+      "high": 280
+    }
+  },
+  "voice_auth": {
+    "default_strictness": 0.76,
+    "min_samples": 3,
+    "pin_unlock_minutes": 15,
+    "reject_cooldown_sec": 8
+  },
+  "full_access": {
+    "confirm_irreversible": true
+  },
+  "memory": {
+    "max_learned_per_persona": 30,
+    "max_learned_chars": 2400
+  },
+  "followups": {
+    "enabled": true,
+    "max_per_day": 3,
+    "quiet_start": "22:00",
+    "quiet_end": "08:00",
+    "idle_greet_minutes": 45,
+    "check_interval_minutes": 20,
+    "call_processes": ["zoom.exe", "teams.exe", "ms-teams.exe", "slack.exe", "discord.exe", "webex.exe", "skype.exe"]
+  },
+  "models": {
+    "gemini_text": "gemini-helium",
+    "gemini_live": "models/gemini-4-live",
+    "claude_text": "claude-sonnet-4-20250514",
+    "vad_url": "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx",
+    "speaker_url": "https://github.com/resemble-ai/Resemblyzer/raw/master/resemblyzer/pretrained.pt"
+  }
+}

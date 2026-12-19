@@ -1,0 +1,64 @@
+{
+  "name": "vayu-desktop-agent",
+  "version": "1.0.0",
+  "description": "Vayu — Windows 10+ bilingual voice AI desktop agent",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win nsis --publish never"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.vayu.desktop.agent",
+    "productName": "Vayu",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron/**/*",
+      "renderer/**/*",
+      "package.json",
+      "!models/**/*",
+      "!backend/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "dist-py/vayu-backend.exe",
+        "to": "backend/vayu-backend.exe"
+      },
+      {
+        "from": "dist-py/vayu-helper.exe",
+        "to": "backend/vayu-helper.exe"
+      },
+      {
+        "from": "personas",
+        "to": "personas"
+      },
+      {
+        "from": "config",
+        "to": "config"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "Vayu-Setup-${version}.exe",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Vayu"
+    }
+  }
+}
