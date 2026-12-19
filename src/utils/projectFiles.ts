@@ -8,6 +8,8 @@ import electronPreload from '../../vayu/electron/preload.js?raw';
 import rendererHtml from '../../vayu/renderer/index.html?raw';
 import rendererCss from '../../vayu/renderer/styles.css?raw';
 import rendererGalaxy from '../../vayu/renderer/galaxy.js?raw';
+import rendererOffice from '../../vayu/renderer/office.js?raw';
+import rendererMemoryNet from '../../vayu/renderer/memory_net.js?raw';
 import rendererVoiceOrb from '../../vayu/renderer/voice_orb.js?raw';
 import rendererAudio from '../../vayu/renderer/audio.js?raw';
 import rendererOnboarding from '../../vayu/renderer/onboarding.js?raw';
@@ -51,6 +53,8 @@ export const PROJECT_FILES: ProjectFile[] = [
   { path: 'renderer/index.html', group: 'Renderer UI', content: rendererHtml },
   { path: 'renderer/styles.css', group: 'Renderer UI', content: rendererCss },
   { path: 'renderer/galaxy.js', group: 'Renderer UI', content: rendererGalaxy },
+  { path: 'renderer/office.js', group: 'Renderer UI', content: rendererOffice },
+  { path: 'renderer/memory_net.js', group: 'Renderer UI', content: rendererMemoryNet },
   { path: 'renderer/voice_orb.js', group: 'Renderer UI', content: rendererVoiceOrb },
   { path: 'renderer/audio.js', group: 'Renderer UI', content: rendererAudio },
   { path: 'renderer/onboarding.js', group: 'Renderer UI', content: rendererOnboarding },

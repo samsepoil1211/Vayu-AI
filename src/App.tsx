@@ -1,25 +1,59 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  Bell,
+  Blocks,
+  Bot,
   Brain,
   Code2,
   Download,
+  Eye,
+  EyeOff,
+  FolderOpen,
+  LayoutDashboard,
+  Link2,
+  ListTodo,
   Lock,
+  MessageSquareText,
   Mic,
   MicOff,
-  SlidersHorizontal,
-  Square,
+  Power,
+  Settings,
+  Sparkles,
+  Wrench,
+  Workflow,
   X,
 } from 'lucide-react';
-import { GalaxyCanvas } from './components/GalaxyCanvas';
-import { OnboardingFlow } from './components/OnboardingFlow';
+import { GalaxyEngine, type GalaxyHotspot, type GalaxyLayout, type OrbAudioMode } from './components/GalaxyEngine';
+import { NeuralMemoryCanvas, type HabitRecord, type MemoryRecord, type MemoryType } from './components/NeuralMemoryCanvas';
+import { OnboardingSpec, type ScanCalloutItem } from './components/OnboardingSpec';
+import { PixelOfficeCanvas, type OfficeAgent } from './components/PixelOfficeCanvas';
 import { SourceDrawer } from './components/SourceDrawer';
-import { VoiceOrb } from './components/VoiceOrb';
-import { estimateSpeechDurationMs, estimateWordIndex } from './utils/audioAnalysis';
-import { matchPersonaByPhrase, type PersonaConfig } from './utils/personas';
+import { WordSubtitle } from './components/WordSubtitle';
+import {
+  GEMINI_PREBUILT_VOICES,
+  matchPersonaByPhrase,
+  type PersonaConfig,
+} from './utils/personas';
+import { isNotepadCommand, isRiskyCommand } from './utils/onboardingScript';
 import { APP_CONFIG, PERSONAS, PROJECT_FILES } from './utils/projectFiles';
 import { buildZip } from './utils/zip';
+import {
+  INITIAL_BRAIN_STATES,
+  connectClaudeBrowser,
+  connectGeminiBrowser,
+  formatBrainBadge,
+  formatStatusChip,
+  nowClock,
+  scrubSecrets,
+  validateVoiceSample,
+  type BrainProvider,
+  type BrainStatus,
+} from './utils/brainConnect';
 
-type DrawerKind = 'memory' | 'settings' | null;
+type AppMode = 'space' | 'office';
+type OfficeTab = 'office' | 'list' | 'memory';
+type TaskFilter = 'all' | 'working' | 'waiting' | 'done';
 
 interface VoiceSession {
   id: string;
@@ -28,31 +62,34 @@ interface VoiceSession {
   lines: string[];
 }
 
-interface AgentTaskCard {
+interface AgentTask {
   id: string;
   name: string;
   color: string;
   action: string;
-  status: 'planning' | 'working' | 'waiting for me' | 'done' | 'failed';
+  status: OfficeAgent['status'];
   progress: number;
   elapsed: string;
 }
 
-interface MemoryItem {
-  id: string;
-  category: string;
-  content: string;
-  pinned: boolean;
-}
+const DEFAULT_ASSISTANT_NAME = 'VAYU';
 
-interface HabitItem {
-  id: string;
-  label: string;
-  bucket: string;
-  count: number;
-  confidence: number;
-  pinned: boolean;
-  muted: boolean;
+function Sparkline({ data, color }: { data: number[]; color: string }) {
+  const max = Math.max(100, ...data);
+  const w = 160;
+  const h = 34;
+  const pts = data
+    .map((v, i) => {
+      const x = (i / Math.max(1, data.length - 1)) * w;
+      const y = h - (Math.min(max, Math.max(0, v)) / max) * (h - 4) - 2;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(' ');
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-[34px] block">
+      <polyline fill="none" stroke={color} strokeWidth="1.6" points={pts} />
+    </svg>
+  );
 }
 
 export default function App() {
@@ -63,6 +100,12 @@ export default function App() {
       return false;
     }
   });
+  const [appMode, setAppMode] = useState<AppMode>('space');
+  const [officeTab, setOfficeTab] = useState<OfficeTab>('office');
+  const [rightTab, setRightTab] = useState<'chat' | 'activity'>('chat');
+  const [activeNav, setActiveNav] = useState<string>('office');
+  const [taskFilter, setTaskFilter] = useState<TaskFilter>('all');
+
   const [language, setLanguage] = useState<'hinglish' | 'en'>(() => {
     try {
       return localStorage.getItem('vayu_lang') === 'en' ? 'en' : 'hinglish';
@@ -78,20 +121,28 @@ export default function App() {
     }
   });
   const [activePersona, setActivePersona] = useState<PersonaConfig>(
-    () => PERSONAS.find((p) => p.id === 'jarvis') ?? PERSONAS[0],
+    () => PERSONAS.find((p) => p.id === 'default') ?? PERSONAS[0],
   );
-  const [drawer, setDrawer] = useState<DrawerKind>(null);
+  const [accentPreview, setAccentPreview] = useState<{ accent: string; secondary: string } | null>(null);
+  const [galaxyLayout, setGalaxyLayout] = useState<GalaxyLayout>('spiral');
+  const [scanCallouts, setScanCallouts] = useState<ScanCalloutItem[]>([]);
+  const [namePreview, setNamePreview] = useState('');
+  const [burstKey, setBurstKey] = useState(0);
+
+  const [audioMode, setAudioMode] = useState<OrbAudioMode>('idle');
+  const [muted, setMuted] = useState(true);
+  const [micAnalyser, setMicAnalyser] = useState<AnalyserNode | null>(null);
+  const [subtitle, setSubtitle] = useState<string>(
+    () => activePersona.greeting,
+  );
+
+  const [hotspotDrawer, setHotspotDrawer] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
   const [pinModalOpen, setPinModalOpen] = useState(false);
   const [pinValue, setPinValue] = useState('');
   const [pinStatus, setPinStatus] = useState('');
-  const [muted, setMuted] = useState(true);
-  const [presence, setPresence] = useState<'listening' | 'thinking' | 'speaking' | 'idle'>('idle');
-  const [subtitle, setSubtitle] = useState<string>(() => activePersona.greeting);
-  const [activeWordIdx, setActiveWordIdx] = useState<number>(-1);
-  const [micAnalyser, setMicAnalyser] = useState<AnalyserNode | null>(null);
-  const [energy, setEnergy] = useState(0.12);
-  const [burstKey, setBurstKey] = useState(0);
+
   const [sessions, setSessions] = useState<VoiceSession[]>(() => {
     try {
       const raw = localStorage.getItem('vayu_voice_sessions');
@@ -100,17 +151,32 @@ export default function App() {
       return [];
     }
   });
-  const [openSession, setOpenSession] = useState<VoiceSession | null>(null);
-  const [agents, setAgents] = useState<AgentTaskCard[]>([]);
-  const [timeline, setTimeline] = useState<string[]>([]);
-  const [memories, setMemories] = useState<MemoryItem[]>(() => {
+  const [agents, setAgents] = useState<AgentTask[]>([]);
+  const [activityLog, setActivityLog] = useState<string[]>([]);
+  const [memories, setMemories] = useState<MemoryRecord[]>(() => {
     try {
       const raw = localStorage.getItem('vayu_browser_memories');
-      return raw ? (JSON.parse(raw) as MemoryItem[]) : [];
+      return raw ? (JSON.parse(raw) as MemoryRecord[]) : [];
     } catch {
       return [];
     }
   });
+  const [habits, setHabits] = useState<HabitRecord[]>(() => {
+    try {
+      const raw = localStorage.getItem('vayu_browser_habits');
+      return raw ? (JSON.parse(raw) as HabitRecord[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [habitEnabled, setHabitEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('vayu_habit_enabled') === '1';
+    } catch {
+      return false;
+    }
+  });
+
   const [geminiKey, setGeminiKey] = useState<string>(() => {
     try {
       return localStorage.getItem('vayu_preview_gemini_key') || '';
@@ -125,94 +191,240 @@ export default function App() {
       return '';
     }
   });
-  const [keyStatus, setKeyStatus] = useState('');
-  const [memoryTab, setMemoryTab] = useState<'memories' | 'habits'>('memories');
-  const [habitEnabled, setHabitEnabled] = useState<boolean>(() => {
+  const [showGeminiKey, setShowGeminiKey] = useState(false);
+  const [showClaudeKey, setShowClaudeKey] = useState(false);
+  const [brainStates, setBrainStates] = useState<Record<BrainProvider, BrainStatus>>(INITIAL_BRAIN_STATES);
+  const [brainRoute, setBrainRoute] = useState<'auto' | 'gemini' | 'claude'>('auto');
+  const [selectedGeminiModel, setSelectedGeminiModel] = useState('');
+  const [selectedGeminiLiveModel, setSelectedGeminiLiveModel] = useState('');
+  const [selectedClaudeModel, setSelectedClaudeModel] = useState('');
+  const [voiceThreshold, setVoiceThreshold] = useState(0.7);
+  const [voiceTestStatus, setVoiceTestStatus] = useState('');
+  const [voicePreviewNote, setVoicePreviewNote] = useState('');
+  const [personaVoices, setPersonaVoices] = useState<Record<string, string>>(() => {
     try {
-      return localStorage.getItem('vayu_habit_enabled') === '1';
+      const raw = localStorage.getItem('vayu_persona_voices');
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
     } catch {
-      return false;
+      return {};
     }
   });
-  const [habitAutoOpen, setHabitAutoOpen] = useState<boolean>(false);
-  const [habitMaxSug, setHabitMaxSug] = useState<number>(2);
-  const [habits, setHabits] = useState<HabitItem[]>(() => {
-    try {
-      const raw = localStorage.getItem('vayu_browser_habits');
-      return raw ? (JSON.parse(raw) as HabitItem[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [recentActions, setRecentActions] = useState<
+    Array<{ time: string; persona: string; action: string; status: string; detail: string }>
+  >([]);
+  const [diagnosticsLog, setDiagnosticsLog] = useState<string[]>([]);
+
+  // Live clock & real browser perf/memory sparklines (no Math.random fake values)
+  const [clock, setClock] = useState(() => nowClock());
+  const [memHistory, setMemHistory] = useState<number[]>([]);
+  const [fpsHistory, setFpsHistory] = useState<number[]>([]);
+
   const micStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const wordTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
+  const autoTestedRef = useRef(false);
 
-  const accent = activePersona.theme.accent;
-  const hasWorkingAgent = agents.some((a) => a.status === 'working' || a.status === 'planning');
-  const subtitleWords = subtitle.trim().split(/\s+/).filter(Boolean);
+  const effectiveAccent = accentPreview?.accent ?? activePersona.theme.accent;
+  const effectiveSecondary = accentPreview?.secondary ?? activePersona.theme.secondary;
 
-  const nav = navigator as Navigator & {
+  const navInfo = navigator as Navigator & {
     deviceMemory?: number;
     connection?: { effectiveType?: string };
   };
-  const liveSysSummary = [
-    navigator.hardwareConcurrency ? `CPU ${navigator.hardwareConcurrency}t` : 'CPU N/A',
-    nav.deviceMemory ? `RAM ${nav.deviceMemory}GB` : 'RAM N/A',
-    `${window.screen.width}×${window.screen.height}`,
-    nav.connection?.effectiveType ? `Net ${nav.connection.effectiveType}` : 'Net N/A',
-  ].join(' · ');
+  const realCores = navigator.hardwareConcurrency || 0;
+  const realRamGb = navInfo.deviceMemory || 0;
+  const realNet = navInfo.connection?.effectiveType?.toUpperCase() || (navigator.onLine ? 'ONLINE' : 'OFFLINE');
+  const brainBadge = useMemo(() => formatBrainBadge(brainStates), [brainStates]);
+
+  const appendDiag = useCallback((line: string) => {
+    const clean = scrubSecrets(line);
+    setDiagnosticsLog((prev) => [`${nowClock()} ${clean}`, ...prev].slice(0, 60));
+  }, []);
+
+  const pushRecentAction = useCallback(
+    (action: string, status: string, detail: string) => {
+      setRecentActions((prev) =>
+        [
+          {
+            time: nowClock(),
+            persona: activePersona.name,
+            action,
+            status,
+            detail,
+          },
+          ...prev,
+        ].slice(0, 25),
+      );
+      appendDiag(`[action] ${action} (${status}) — ${detail}`);
+    },
+    [activePersona.name, appendDiag],
+  );
+
+  const previewPersonaVoice = useCallback(
+    (persona: PersonaConfig, voiceName: string) => {
+      const line = persona.sample_lines[0] || persona.sample_line || persona.greeting;
+      setVoicePreviewNote(
+        brainBadge.tone === 'green'
+          ? `Previewing ${persona.name} · ${voiceName} (browser speech preview; Gemini Live audio runs in Windows .exe)`
+          : `${persona.name} · ${voiceName}: Gemini Live not connected — browser speech preview`,
+      );
+      appendDiag(`[voice_picker] preview ${persona.id} -> ${voiceName}`);
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+          const u = new SpeechSynthesisUtterance(line);
+          u.lang = language === 'hinglish' ? 'hi-IN' : 'en-US';
+          u.rate = persona.pace === 'brisk' ? 1.12 : persona.pace === 'deliberate-slow' ? 0.82 : 0.96;
+          u.pitch = persona.id === 'venom' ? 0.65 : persona.id === 'jarvis' ? 0.86 : persona.id === 'ultron' ? 0.92 : 1.06;
+          window.speechSynthesis.speak(u);
+        } catch {
+          // ignore synthesis errors
+        }
+      }
+    },
+    [appendDiag, brainBadge.tone, language],
+  );
+
+  const connectProvider = useCallback(
+    async (provider: BrainProvider, rawKeyOverride?: string) => {
+      const key =
+        rawKeyOverride !== undefined
+          ? rawKeyOverride.trim()
+          : provider === 'gemini'
+            ? geminiKey.trim()
+            : provider === 'claude'
+              ? claudeKey.trim()
+              : '';
+
+      if (provider === 'gemini' && key) {
+        setGeminiKey(key);
+        try {
+          localStorage.setItem('vayu_preview_gemini_key', key);
+        } catch {
+          // ignore
+        }
+      }
+      if (provider === 'claude' && key) {
+        setClaudeKey(key);
+        try {
+          localStorage.setItem('vayu_preview_claude_key', key);
+        } catch {
+          // ignore
+        }
+      }
+
+      setBrainStates((prev) => ({
+        ...prev,
+        [provider]: { ...prev[provider], state: 'connecting', reason: '' },
+      }));
+      appendDiag(`[brain] connecting ${provider}…`);
+
+      let result: BrainStatus;
+      if (provider === 'gemini') {
+        result = await connectGeminiBrowser(key);
+        if (result.state === 'connected') {
+          setSelectedGeminiModel((cur) => cur || result.model);
+          setSelectedGeminiLiveModel((cur) => cur || result.liveModel || '');
+        }
+      } else if (provider === 'claude') {
+        result = await connectClaudeBrowser(key);
+        if (result.state === 'connected') {
+          setSelectedClaudeModel((cur) => cur || result.model);
+        }
+      } else {
+        result = {
+          provider: 'claude_code',
+          state: 'failed',
+          model: '',
+          models: [],
+          latencyMs: 0,
+          reason: 'Local claude CLI check runs inside Windows .exe',
+          checkedAt: nowClock(),
+        };
+      }
+
+      setBrainStates((prev) => ({ ...prev, [provider]: result }));
+      appendDiag(
+        result.state === 'connected'
+          ? `[brain] ${provider} connected · ${result.model} · ${result.latencyMs}ms`
+          : `[brain] ${provider} failed · ${result.reason}`,
+      );
+    },
+    [geminiKey, claudeKey, appendDiag],
+  );
+
+  // Auto-test saved Gemini key on startup (real request, never faked)
+  useEffect(() => {
+    if (autoTestedRef.current) return;
+    autoTestedRef.current = true;
+    if (geminiKey.trim()) {
+      void connectProvider('gemini', geminiKey);
+    }
+  }, [geminiKey, connectProvider]);
+
+  useEffect(() => {
+    let frames = 0;
+    let lastTs = performance.now();
+    let rafId = 0;
+    const countFrame = () => {
+      frames += 1;
+      rafId = requestAnimationFrame(countFrame);
+    };
+    rafId = requestAnimationFrame(countFrame);
+
+    const id = window.setInterval(() => {
+      const now = performance.now();
+      const elapsedSec = Math.max(0.1, (now - lastTs) / 1000);
+      const realFps = Math.round(frames / elapsedSec);
+      frames = 0;
+      lastTs = now;
+      setClock(nowClock());
+      setFpsHistory((prev) => [...prev.slice(-17), realFps]);
+
+      const perf = performance as Performance & {
+        memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number };
+      };
+      if (perf.memory) {
+        const heapPct = Math.round(
+          (perf.memory.usedJSHeapSize / Math.max(1, perf.memory.jsHeapSizeLimit)) * 100,
+        );
+        setMemHistory((prev) => [...prev.slice(-17), heapPct]);
+      }
+    }, 1500);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.clearInterval(id);
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
-      if (wordTimerRef.current !== null) window.clearInterval(wordTimerRef.current);
       recognitionRef.current?.stop();
       micStreamRef.current?.getTracks().forEach((t) => t.stop());
       audioCtxRef.current?.close().catch(() => {});
     };
   }, []);
 
-  const stopWordHighlight = () => {
-    if (wordTimerRef.current !== null) {
-      window.clearInterval(wordTimerRef.current);
-      wordTimerRef.current = null;
-    }
-    setActiveWordIdx(-1);
-  };
-
-  const speakSubtitle = (text: string) => {
-    stopWordHighlight();
-    setSubtitle(text);
-    const words = text.trim().split(/\s+/).filter(Boolean);
-    if (words.length === 0) return;
-    const duration = estimateSpeechDurationMs(text);
-    const started = performance.now();
-    setActiveWordIdx(0);
-    setPresence('speaking');
-    wordTimerRef.current = window.setInterval(() => {
-      const elapsed = performance.now() - started;
-      const idx = estimateWordIndex(words.length, elapsed, duration);
-      setActiveWordIdx(idx);
-      if (elapsed >= duration) {
-        stopWordHighlight();
-        setPresence(micStreamRef.current ? 'listening' : 'idle');
-      }
-    }, 60);
-  };
-
-  const toggleLanguage = () => {
-    const next = language === 'en' ? 'hinglish' : 'en';
-    setLanguage(next);
+  const persistMemories = (next: MemoryRecord[]) => {
+    setMemories(next);
     try {
-      localStorage.setItem('vayu_lang', next);
+      localStorage.setItem('vayu_browser_memories', JSON.stringify(next));
     } catch {
       // Ignore storage error.
     }
   };
 
-  const pushTimeline = (entry: string) => {
-    setTimeline((prev) => [`${new Date().toLocaleTimeString()} · ${entry}`, ...prev].slice(0, 10));
+  const persistHabits = (next: HabitRecord[]) => {
+    setHabits(next);
+    try {
+      localStorage.setItem('vayu_browser_habits', JSON.stringify(next));
+    } catch {
+      // Ignore storage error.
+    }
+  };
+
+  const pushActivity = (entry: string) => {
+    setActivityLog((prev) => [`${new Date().toLocaleTimeString([], { hour12: false })} · ${entry}`, ...prev].slice(0, 30));
   };
 
   const pushSessionLine = (role: string, line: string) => {
@@ -238,24 +450,43 @@ export default function App() {
     });
   };
 
-  const switchTo = (persona: PersonaConfig) => {
+  const switchTo = useCallback((persona: PersonaConfig, burst = true) => {
     setActivePersona(persona);
-    setBurstKey((k) => k + 1);
-    setEnergy(0.7);
-    speakSubtitle(persona.greeting);
+    if (burst) setBurstKey((k) => k + 1);
+    setSubtitle(persona.greeting);
+    setAudioMode('speaking');
     pushSessionLine(persona.name, persona.greeting);
-    pushTimeline(`Persona switched → ${persona.name} (${persona.motion_style})`);
-  };
+    pushActivity(`Persona → ${persona.name}`);
+    window.setTimeout(() => setAudioMode(micStreamRef.current ? 'listening' : 'idle'), 1800);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleStop = () => {
-    stopWordHighlight();
     recognitionRef.current?.stop();
     setBurstKey((k) => k + 1);
-    setEnergy(0.06);
-    setPresence('idle');
+    setAudioMode('idle');
     setAgents([]);
-    setSubtitle(language === 'en' ? 'Stopped.' : 'ठीक है, रुक गया।');
-    pushTimeline('Rok do triggered');
+    setSubtitle(language === 'en' ? 'Stopped. Ready when you are.' : 'Theek hai, ruk gayi.');
+    pushActivity('Rok do triggered');
+  };
+
+  const handleLanguage = (next: 'hinglish' | 'en') => {
+    setLanguage(next);
+    try {
+      localStorage.setItem('vayu_lang', next);
+    } catch {
+      // Ignore storage error.
+    }
+  };
+
+  const handleHabitToggle = (val: boolean) => {
+    setHabitEnabled(val);
+    try {
+      localStorage.setItem('vayu_habit_enabled', val ? '1' : '0');
+    } catch {
+      // Ignore storage error.
+    }
+    pushActivity(`Habit learning → ${val ? 'ON' : 'OFF'}`);
   };
 
   const toggleMic = async () => {
@@ -268,8 +499,7 @@ export default function App() {
       audioCtxRef.current = null;
       setMicAnalyser(null);
       setMuted(true);
-      stopWordHighlight();
-      setPresence('idle');
+      setAudioMode('idle');
       return;
     }
 
@@ -285,20 +515,20 @@ export default function App() {
       audioCtxRef.current = ctx;
       setMicAnalyser(analyser);
       setMuted(false);
-      setPresence('listening');
+      setAudioMode('listening');
       setSubtitle(
         language === 'en'
-          ? 'Mic active (voice only). Say "Hey Jarvis", "Hey Friday", "Hey Ultron", "Hey Venom", or "Hey Vayu".'
-          : 'Mic active (voice only). Bolo "Hey Jarvis", "Hey Friday", "Hey Ultron", "Hey Venom", ya "Hey Vayu".',
+          ? 'Listening. Say "office dikhao", "space me aao", or "Hey Jarvis".'
+          : 'Sun rahi hoon. Bolo "office dikhao", "space me aao", ya "Hey Jarvis".',
       );
-      pushTimeline('Mic enabled (voice only)');
+      pushActivity('Mic active (voice only)');
 
       const win = window as Window & {
         SpeechRecognition?: new () => {
           continuous: boolean;
           interimResults: boolean;
           lang: string;
-          onresult: ((evt: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+          onresult: ((evt: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
           start: () => void;
           stop: () => void;
         };
@@ -306,7 +536,7 @@ export default function App() {
           continuous: boolean;
           interimResults: boolean;
           lang: string;
-          onresult: ((evt: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+          onresult: ((evt: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
           start: () => void;
           stop: () => void;
         };
@@ -318,68 +548,91 @@ export default function App() {
         rec.interimResults = false;
         rec.lang = 'en-IN';
         rec.onresult = (evt) => {
-          const last = evt.results[evt.results.length - 1];
-          const text = last?.[0]?.transcript?.trim() || '';
+          const text = evt.results[evt.results.length - 1]?.[0]?.transcript?.trim() || '';
           if (!text) return;
           pushSessionLine('Owner', text);
+          const low = text.toLowerCase();
+
+          if (low.includes('office dikhao') || low.includes('show office')) {
+            setAppMode('office');
+            setOfficeTab('office');
+            setSubtitle('Office Mode khol diya.');
+            pushActivity('Mode → Office');
+            return;
+          }
+          if (low.includes('space me aao') || low.includes('space mode')) {
+            setAppMode('space');
+            setSubtitle('Space Mode me wapas aa gayi.');
+            pushActivity('Mode → Space');
+            return;
+          }
+          if (low.includes('meri aadatein dikhao') || low.includes('mere habits') || low.includes('memory dikhao')) {
+            setAppMode('office');
+            setOfficeTab('memory');
+            return;
+          }
+          if (low.includes('habit learning band karo')) {
+            handleHabitToggle(false);
+            setSubtitle('Habit learning band kar diya.');
+            return;
+          }
+          if (low.includes('sab kuch clear karo')) {
+            persistHabits([]);
+            setSubtitle('Saari habits clear kar di.');
+            return;
+          }
+          if (isNotepadCommand(text)) {
+            const honestLine = activePersona.helper_off_line;
+            setSubtitle(honestLine);
+            pushRecentAction(
+              'open_notepad',
+              'blocked',
+              'Full-access helper is not running in browser preview (Windows .exe launches notepad.exe)',
+            );
+            return;
+          }
+          if (isRiskyCommand(text)) {
+            const askLine = `Ye risky kaam hai. Kholun? Haan ya na — "${text}"`;
+            setSubtitle(askLine);
+            pushRecentAction('risky_action', 'waiting', `Asked confirmation: ${text}`);
+            return;
+          }
+          if (low.includes('brain claude')) {
+            setBrainRoute('claude');
+            setSubtitle('Primary brain ab Claude set kar diya.');
+            appendDiag('[voice] brain route → claude');
+            return;
+          }
+          if (low.includes('brain gemini')) {
+            setBrainRoute('gemini');
+            setSubtitle('Primary brain ab Gemini set kar diya.');
+            appendDiag('[voice] brain route → gemini');
+            return;
+          }
           const matched = matchPersonaByPhrase(PERSONAS, text);
           if (matched) {
-            switchTo(matched);
-            return;
-          }
-          const low = text.toLowerCase();
-          if (low.includes('habit learning band karo') || low.includes('aadat seekhna band karo')) {
-            setHabitEnabled(false);
-            try { localStorage.setItem('vayu_habit_enabled', '0'); } catch { /* ignore */ }
-            speakSubtitle('Habit learning band kar diya — ab kuch record nahi hoga.');
-            pushTimeline('Habit learning turned OFF (voice)');
-            return;
-          }
-          if (low.includes('sab kuch clear karo') || low.includes('saari aadatein clear karo')) {
-            setHabits([]);
-            try { localStorage.removeItem('vayu_browser_habits'); } catch { /* ignore */ }
-            speakSubtitle('Saare usage patterns aur habits clear kar diye.');
-            pushTimeline('Habits cleared (voice)');
-            return;
-          }
-          if (low.includes('meri aadatein dikhao') || low.includes('mere habits')) {
-            setMemoryTab('habits');
-            setDrawer('memory');
-            return;
-          }
-          if (low.includes('yeh aadat bhool jao') || low.includes('ye aadat bhool jao')) {
-            const target = low.replace(/yeh aadat bhool jao|ye aadat bhool jao/g, '').trim();
-            if (target) {
-              setHabits((prev) => {
-                const next = prev.filter((h) => !h.label.toLowerCase().includes(target));
-                try { localStorage.setItem('vayu_browser_habits', JSON.stringify(next)); } catch { /* ignore */ }
-                return next;
-              });
-              speakSubtitle('Theek hai, yeh aadat bhool gaya.');
-            }
+            switchTo(matched, true);
             return;
           }
           if (low.includes('yaad rakhna')) {
             const note = text.replace(/yeh yaad rakhna|yaad rakhna/i, '').trim();
             if (note) {
-              const item: MemoryItem = { id: `${Date.now()}`, category: 'facts', content: note, pinned: false };
-              setMemories((prev) => {
-                const updated = [item, ...prev];
-                localStorage.setItem('vayu_browser_memories', JSON.stringify(updated));
-                return updated;
-              });
-              setSubtitle('yaad kar liya');
-              pushTimeline(`Saved memory: ${note}`);
+              persistMemories([
+                { id: `${Date.now()}`, category: 'identity', content: note, topic: note.split(/\s+/)[0] },
+                ...memories,
+              ]);
+              setSubtitle('Yaad rakh liya.');
+              pushActivity(`Memory saved: ${note}`);
             }
             return;
           }
-          setSubtitle(`Heard: "${text}" · Full PC tool execution runs in the Windows .exe.`);
+          setSubtitle(`Heard: "${text}"`);
           setAgents([
             {
               id: `${Date.now()}`,
               name: activePersona.name,
               color: activePersona.theme.accent,
-              action: `Voice request: ${text}`,
+              action: text,
               status: 'waiting for me',
               progress: 100,
               elapsed: '0s',
@@ -407,571 +660,1036 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const spaceHotspots = useMemo<GalaxyHotspot[]>(
+    () => [
+      { id: 'agents', label: 'Agents', value: `${agents.length}`, unit: 'ACTIVE', angle: -2.35, radiusFactor: 0.78 },
+      { id: 'tasks', label: 'Tasks', value: `${agents.filter((a) => a.status !== 'done').length}`, unit: 'OPEN', angle: -0.78, radiusFactor: 0.76 },
+      { id: 'files', label: 'Files', value: `${PROJECT_FILES.length}`, unit: 'BUNDLE', angle: 0.42, radiusFactor: 0.78 },
+      { id: 'memory', label: 'Memory', value: `${memories.length}`, unit: 'FACTS', angle: 2.38, radiusFactor: 0.8 },
+      { id: 'system', label: 'System', value: realRamGb ? `${realRamGb} GB` : `${realCores}T`, unit: realNet, angle: 1.48, radiusFactor: 0.7 },
+      { id: 'connections', label: 'Connections', value: brainBadge.tone === 'green' ? 'LINKED' : 'OFFLINE', unit: 'BRAINS', angle: -1.56, radiusFactor: 0.68 },
+    ],
+    [agents, memories.length, realRamGb, realCores, realNet, brainBadge.tone],
+  );
+
+  const handleHotspotClick = useCallback((id: string) => {
+    if (id === 'memory') {
+      setAppMode('office');
+      setOfficeTab('memory');
+      return;
+    }
+    if (id === 'agents') {
+      setAppMode('office');
+      setOfficeTab('office');
+      return;
+    }
+    setHotspotDrawer(id);
+  }, []);
+
+  const filteredTasks = useMemo(() => {
+    if (taskFilter === 'all') return agents;
+    if (taskFilter === 'waiting') return agents.filter((a) => a.status === 'waiting for me');
+    if (taskFilter === 'working') return agents.filter((a) => a.status === 'working' || a.status === 'planning');
+    return agents.filter((a) => a.status === 'done' || a.status === 'failed');
+  }, [agents, taskFilter]);
+
+  const handleAccentPreview = useCallback((a: string | null, s: string | null) => {
+    setAccentPreview(a && s ? { accent: a, secondary: s } : null);
+  }, []);
+
+  const latestLines = sessions[0]?.lines ?? [];
+
+  const officeNavItems = [
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, tab: 'office' as OfficeTab },
+    { id: 'office', label: 'Agent Office', icon: Sparkles, tab: 'office' as OfficeTab },
+    { id: 'agents', label: 'Agents', icon: Bot, tab: 'list' as OfficeTab },
+    { id: 'tasks', label: 'Tasks', icon: ListTodo, tab: 'list' as OfficeTab },
+    { id: 'files', label: 'Files', icon: FolderOpen, tab: 'office' as OfficeTab },
+    { id: 'comm', label: 'Communication', icon: MessageSquareText, tab: 'office' as OfficeTab },
+    { id: 'connectivity', label: 'Connectivity', icon: Link2, tab: 'office' as OfficeTab },
+    { id: 'plugins', label: 'Plugins', icon: Blocks, tab: 'office' as OfficeTab },
+    { id: 'memory', label: 'Memory', icon: Brain, tab: 'memory' as OfficeTab },
+    { id: 'automation', label: 'Automation', icon: Workflow, tab: 'list' as OfficeTab },
+    { id: 'tools', label: 'Tools', icon: Wrench, tab: 'office' as OfficeTab },
+    { id: 'settings', label: 'Settings', icon: Settings, tab: 'office' as OfficeTab },
+  ];
+
+  const handleExportHabits = () => {
+    const blob = new Blob([JSON.stringify({ habits, habitEnabled }, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'vayu-habits.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div
-      className="relative w-full h-full bg-black text-zinc-100 overflow-hidden select-none"
+      className="relative w-full h-full bg-[#04070f] text-[#e6f0ff] overflow-hidden select-none"
       data-persona={activePersona.id}
     >
-      <GalaxyCanvas
-        accentHex={accent}
-        secondaryHex={activePersona.theme.secondary}
-        energy={energy}
-        burstKey={burstKey}
-      />
+      {/* Persistent full-screen Canvas 2D Galaxy Engine (onboarding + Space Mode) */}
+      {(!onboardingDone || appMode === 'space') && (
+        <GalaxyEngine
+          layout={onboardingDone ? 'space' : galaxyLayout}
+          accentHex={effectiveAccent}
+          secondaryHex={effectiveSecondary}
+          personaId={activePersona.id}
+          audioMode={audioMode}
+          analyser={micAnalyser}
+          userNameText={namePreview || ownerName}
+          hotspots={spaceHotspots}
+          showHotspots={onboardingDone && appMode === 'space'}
+          onHotspotClick={handleHotspotClick}
+          burstKey={burstKey}
+          scanCallouts={scanCallouts}
+        />
+      )}
 
+      {/* 14-Step Cinematic Onboarding */}
       {!onboardingDone && (
-        <OnboardingFlow
+        <OnboardingSpec
+          assistantName={DEFAULT_ASSISTANT_NAME}
           personas={PERSONAS}
           activePersona={activePersona}
           language={language}
-          onToggleLanguage={toggleLanguage}
-          onSelectPersona={(p) => switchTo(p)}
+          habitEnabled={habitEnabled}
+          brainStates={brainStates}
+          geminiKey={geminiKey}
+          claudeKey={claudeKey}
+          onChangeGeminiKey={setGeminiKey}
+          onChangeClaudeKey={setClaudeKey}
+          onConnectProvider={(provider, key) => {
+            void connectProvider(provider, key);
+          }}
+          onToggleLanguage={handleLanguage}
+          onToggleHabitEnabled={handleHabitToggle}
+          onSelectPersona={(p, b) => switchTo(p, Boolean(b))}
+          onLayoutChange={setGalaxyLayout}
+          onAccentPreview={handleAccentPreview}
+          onScanCallouts={setScanCallouts}
+          onNamePreview={setNamePreview}
+          onBurst={() => setBurstKey((k) => k + 1)}
+          onSkipToApp={() => {
+            try { localStorage.setItem('vayu_ob_done', '1'); } catch { /* ignore */ }
+            setAccentPreview(null);
+            setOnboardingDone(true);
+          }}
           onComplete={(name) => {
             if (name) setOwnerName(name);
+            setAccentPreview(null);
             setOnboardingDone(true);
+            setAppMode('space');
+            setSubtitle(brainBadge.tone === 'green' ? activePersona.greeting : 'Not connected — Settings me brain connect karo.');
           }}
         />
       )}
 
-      {/* Top Bar: Language Toggle Left · Rok do + Mute Top Right */}
-      <header className="fixed top-0 left-0 right-0 h-12 px-4 flex items-center justify-between z-20 bg-black/75 border-b border-white/10 backdrop-blur-md">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <button
-            type="button"
-            onClick={toggleLanguage}
-            className="px-2 py-1 text-[11px] rounded border border-white/15 text-zinc-200 hover:border-white/40 cursor-pointer"
-          >
-            {language === 'en' ? 'EN' : 'HI/EN'}
-          </button>
-          <span
-            className="w-2 h-2 rounded-full shrink-0"
-            style={{ backgroundColor: accent, boxShadow: `0 0 12px ${activePersona.theme.glow}` }}
-          />
-          <span className="text-xs font-semibold tracking-[0.28em]">VAYU</span>
-          <span className="text-xs truncate" style={{ color: accent }}>
-            {activePersona.name}
-          </span>
-          {ownerName && <span className="hidden md:inline text-xs text-amber-400">· {ownerName}</span>}
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleStop}
-            className="px-3 py-1 rounded-md text-xs font-medium border border-red-500/70 text-red-300 bg-black/80 hover:bg-red-600 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Square className="w-3 h-3 fill-current" />
-            Rok do
-          </button>
-          <button
-            type="button"
-            onClick={toggleMic}
-            aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-            className="p-1.5 rounded-md border border-white/15 hover:border-white/40 cursor-pointer"
-            style={{ color: muted ? '#a1a1aa' : accent }}
-          >
-            {muted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-          </button>
-          <button
-            type="button"
-            onClick={() => setSourceOpen(true)}
-            className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded-md border border-white/15 hover:border-white/40 cursor-pointer"
-          >
-            <Code2 className="w-3.5 h-3.5" />
-            Source
-          </button>
-          <button
-            type="button"
-            onClick={handleDownloadZip}
-            aria-label="Download full Vayu project ZIP"
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md text-black cursor-pointer"
-            style={{ backgroundColor: accent }}
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">.zip</span>
-          </button>
-        </div>
-      </header>
-
-      {/* Main Voice-Only Shell (Zero text chat box / message composer) */}
-      <div className="relative z-10 h-full pt-12 grid grid-cols-1 md:grid-cols-[248px_1fr]">
-        {/* Left Sidebar: Read-Only Voice History + Memory + Settings + Persona Switcher */}
-        <aside className="hidden md:flex flex-col border-r border-white/10 bg-black/70 backdrop-blur-md p-3 gap-3 overflow-y-auto">
-          <div>
-            <div className="text-[10px] uppercase tracking-[0.18em] text-zinc-500 mb-2">
-              Voice History (Read-only)
+      {/* ===================== A) SPACE MODE (default) ===================== */}
+      {onboardingDone && appMode === 'space' && (
+        <div className="fixed inset-0 z-10 flex flex-col justify-between pointer-events-none">
+          {/* Top chrome */}
+          <header className="flex items-center justify-between px-6 pt-5 pointer-events-auto">
+            <div className="flex items-center gap-2.5">
+              <div
+                className="inline-flex items-center p-0.5 rounded-full bg-[#0a1628]/85 border backdrop-blur-md text-xs font-semibold"
+                style={{ borderColor: `${effectiveAccent}66` }}
+              >
+                <button
+                  type="button"
+                  onClick={() => handleLanguage('hinglish')}
+                  className="px-3 py-1 rounded-full cursor-pointer"
+                  style={{
+                    backgroundColor: language === 'hinglish' ? effectiveAccent : 'transparent',
+                    color: language === 'hinglish' ? '#04070f' : '#cbd5e1',
+                  }}
+                >
+                  Hinglish
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleLanguage('en')}
+                  className="px-3 py-1 rounded-full cursor-pointer"
+                  style={{
+                    backgroundColor: language === 'en' ? effectiveAccent : 'transparent',
+                    color: language === 'en' ? '#04070f' : '#cbd5e1',
+                  }}
+                >
+                  English
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAppMode('office')}
+                className="px-3.5 py-1.5 rounded-full text-xs font-semibold bg-[#0a1628]/85 border border-[#17325a] hover:border-[#2f8bff] text-[#e6f0ff] cursor-pointer"
+              >
+                Office Mode
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className={`brain-badge cursor-pointer ${brainBadge.tone}`}
+                title="Open Brain Connection Settings"
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{
+                    backgroundColor:
+                      brainBadge.tone === 'green'
+                        ? '#1fd1b2'
+                        : brainBadge.tone === 'amber'
+                          ? '#ffc247'
+                          : '#64748b',
+                  }}
+                />
+                {brainBadge.label}
+              </button>
             </div>
-            <div className="space-y-1.5 max-h-48 overflow-y-auto">
-              {sessions.length === 0 ? (
-                <p className="text-xs text-zinc-500">No voice sessions yet.</p>
-              ) : (
-                sessions.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => setOpenSession(s)}
-                    className="w-full text-left px-2.5 py-1.5 rounded-md border border-white/10 bg-white/[0.03] hover:border-white/30 text-xs truncate cursor-pointer"
-                  >
-                    {s.date} · {s.title}
-                  </button>
-                ))
-              )}
-            </div>
-          </div>
 
-          <div className="flex flex-col gap-1.5 border-t border-white/10 pt-3">
+            {/* Always visible Rok do pill */}
             <button
               type="button"
-              onClick={() => { setMemoryTab('memories'); setDrawer(drawer === 'memory' && memoryTab === 'memories' ? null : 'memory'); }}
-              className="w-full px-2.5 py-1.5 rounded-md border border-white/10 hover:border-white/30 text-xs inline-flex items-center gap-2 cursor-pointer"
+              onClick={handleStop}
+              className="px-5 py-1.5 rounded-full bg-[#0a1628]/88 border border-white/20 backdrop-blur-md text-xs font-semibold tracking-wider text-[#e6f0ff] inline-flex items-center gap-2 hover:border-[#ef3b3b] cursor-pointer"
             >
-              <Brain className="w-3.5 h-3.5" style={{ color: accent }} />
-              Memory ({memories.length})
+              <span className="w-2 h-2 rounded-full bg-[#ef3b3b] shadow-[0_0_8px_#ef3b3b]" />
+              Rok do
             </button>
-            <button
-              type="button"
-              onClick={() => { setMemoryTab('habits'); setDrawer(drawer === 'memory' && memoryTab === 'habits' ? null : 'memory'); }}
-              className="w-full px-2.5 py-1.5 rounded-md border border-white/10 hover:border-white/30 text-xs inline-flex items-center justify-between cursor-pointer"
-            >
-              <span>Mere habits</span>
-              <span className="text-[10px] text-zinc-500">{habitEnabled ? `ON · ${habits.length}` : 'OFF'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setDrawer(drawer === 'settings' ? null : 'settings')}
-              className="w-full px-2.5 py-1.5 rounded-md border border-white/10 hover:border-white/30 text-xs inline-flex items-center gap-2 cursor-pointer"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              Settings
-            </button>
-            <button
-              type="button"
-              onClick={() => setOnboardingDone(false)}
-              className="w-full px-2.5 py-1.5 rounded-md border border-white/10 hover:border-white/30 text-xs text-left text-zinc-400 cursor-pointer"
-            >
-              Replay 13-step setup
-            </button>
-          </div>
 
-          <div className="border-t border-white/10 pt-3">
-            <div className="text-[10px] uppercase tracking-[0.18em] text-zinc-500 mb-2">
-              Personas (5 Orbs)
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleMic}
+                aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
+                className="p-2 rounded-full bg-[#0a1628]/85 border border-[#17325a] cursor-pointer"
+                style={{ color: muted ? '#8da9d4' : effectiveAccent }}
+              >
+                {muted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                aria-label="Settings"
+                className="p-2 rounded-full bg-[#0a1628]/85 border border-[#17325a] text-[#cbd5e1] cursor-pointer"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadZip}
+                className="px-3 py-1.5 rounded-full text-xs font-bold text-[#04070f] inline-flex items-center gap-1 cursor-pointer"
+                style={{ backgroundColor: effectiveAccent }}
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">.zip</span>
+              </button>
             </div>
-            <div className="flex flex-col gap-1.5">
+          </header>
+
+          {/* Bottom live subtitle + persona switcher dots */}
+          <footer className="pb-6 px-6 flex flex-col items-center gap-4 pointer-events-auto">
+            <WordSubtitle
+              text={subtitle}
+              accentHex={effectiveAccent}
+              highlightNames={PERSONAS.map((p) => p.name)}
+              goldName={ownerName}
+            />
+            <div className="flex flex-wrap items-center justify-center gap-2">
               {PERSONAS.map((p) => {
-                const isActive = p.id === activePersona.id;
+                const active = p.id === activePersona.id;
                 return (
                   <button
                     key={p.id}
                     type="button"
-                    onClick={() => switchTo(p)}
-                    className="w-full px-2.5 py-1.5 rounded-md border text-xs flex items-center justify-between cursor-pointer bg-black/50"
+                    onClick={() => switchTo(p, true)}
+                    className="px-3 py-1 rounded-full text-xs font-semibold border backdrop-blur-md cursor-pointer transition-all"
                     style={{
-                      borderColor: isActive ? p.theme.accent : 'rgba(255,255,255,0.12)',
-                      color: isActive ? p.theme.accent : '#d4d4d8',
+                      backgroundColor: active ? `${p.theme.accent}28` : 'rgba(10,22,40,0.72)',
+                      borderColor: active ? p.theme.accent : '#17325a',
+                      color: active ? p.theme.accent : '#b6cce8',
                     }}
                   >
-                    <span>{p.name}</span>
-                    <span className="w-2 h-2 rounded-full" style={{ backgroundColor: p.theme.accent }} />
+                    <span
+                      className="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle"
+                      style={{ backgroundColor: p.theme.accent }}
+                    />
+                    {p.name}
                   </button>
                 );
               })}
-            </div>
-          </div>
-        </aside>
-
-        {/* Center: Compact Orb Presence + Live Subtitle + Agents at Work + Timeline + Bottom Strip */}
-        <main className="grid grid-rows-[auto_1fr_auto] h-full overflow-hidden p-4 gap-4">
-          {/* Voice-Reactive Center Visual & Word-Synced Live Subtitle */}
-          <section className="flex flex-col items-center text-center gap-2.5 pt-1">
-            <VoiceOrb
-              accentHex={accent}
-              secondaryHex={activePersona.theme.secondary}
-              motionStyle={activePersona.motion_style}
-              mode={presence}
-              compact={hasWorkingAgent && presence !== 'speaking'}
-              analyser={micAnalyser}
-              energyHint={energy}
-            />
-            <div className="w-full max-w-2xl rounded-xl border border-white/12 bg-black/70 backdrop-blur-md px-4 py-2.5">
-              <p className="text-sm sm:text-base leading-relaxed select-text" aria-live="polite">
-                {activeWordIdx >= 0
-                  ? subtitleWords.map((word, idx) => (
-                      <span
-                        key={`${idx}-${word}`}
-                        className="transition-colors duration-100"
-                        style={
-                          idx === activeWordIdx
-                            ? { color: accent, fontWeight: 600, textShadow: `0 0 12px ${activePersona.theme.glow}` }
-                            : idx < activeWordIdx
-                              ? { color: 'rgba(244,244,245,0.92)' }
-                              : { color: 'rgba(244,244,245,0.45)' }
-                        }
-                      >
-                        {word}
-                        {idx < subtitleWords.length - 1 ? ' ' : ''}
-                      </span>
-                    ))
-                  : <span className="text-zinc-100">{subtitle}</span>}
-              </p>
-            </div>
-          </section>
-
-          {/* Agents at Work + Recent Actions Timeline */}
-          <section className="overflow-y-auto space-y-4 pr-1">
-            <div>
-              <div className="text-[10px] uppercase tracking-[0.18em] text-zinc-500 mb-2">
-                Agents at Work
-              </div>
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                {agents.length === 0 ? (
-                  <div className="rounded-xl border border-white/10 bg-black/65 backdrop-blur-md p-4">
-                    <div className="flex items-center justify-between">
-                      <strong className="text-sm">{activePersona.name} · Standby</strong>
-                      <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded border border-white/15 text-zinc-400">
-                        voice only
-                      </span>
-                    </div>
-                    <p className="text-xs text-zinc-400 mt-1.5">
-                      No active agent task running. Tap the top-right mic icon and speak naturally in Hinglish or English.
-                    </p>
-                  </div>
-                ) : (
-                  agents.map((a) => (
-                    <div
-                      key={a.id}
-                      className="rounded-xl border bg-black/75 backdrop-blur-md p-4 space-y-2 transition-all"
-                      style={{
-                        borderColor: a.color,
-                        boxShadow: a.status === 'waiting for me' ? `0 0 22px ${activePersona.theme.glow}` : undefined,
-                      }}
-                    >
-                      <div className="flex items-center justify-between">
-                        <strong className="text-sm" style={{ color: a.color }}>{a.name}</strong>
-                        <span className="text-[10px] uppercase px-2 py-0.5 rounded border border-white/15">{a.status}</span>
-                      </div>
-                      <p className="text-xs text-zinc-200">{a.action}</p>
-                      <div className="h-1.5 rounded bg-white/10 overflow-hidden">
-                        <div className="h-full" style={{ width: `${a.progress}%`, backgroundColor: a.color }} />
-                      </div>
-                      <div className="text-[11px] text-zinc-500">Elapsed: {a.elapsed} · Window capture active in Windows .exe</div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-
-            <div>
-              <div className="text-[10px] uppercase tracking-[0.18em] text-zinc-500 mb-2">
-                Recent Actions Timeline
-              </div>
-              <div className="rounded-xl border border-white/10 bg-black/60 p-3 space-y-1.5 min-h-[76px]">
-                {timeline.length === 0 ? (
-                  <p className="text-xs text-zinc-500">Actions will appear here live as Vayu executes commands.</p>
-                ) : (
-                  timeline.map((item, idx) => (
-                    <div key={idx} className="text-xs text-zinc-300">
-                      {item}
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          </section>
-
-          {/* Compact Bottom Strip: Tasks · Recent Files · Live System Monitor */}
-          <footer className="grid grid-cols-2 lg:grid-cols-4 gap-3 border-t border-white/10 pt-2.5 text-xs bg-black/50">
-            <div>
-              <div className="text-[10px] uppercase tracking-wider text-zinc-500">Tasks</div>
-              <div className="truncate font-medium">{agents.length} running</div>
-            </div>
-            <div>
-              <div className="text-[10px] uppercase tracking-wider text-zinc-500">Recent Files</div>
-              <div className="truncate font-medium">None created yet</div>
-            </div>
-            <div className="col-span-2 lg:col-span-1">
-              <div className="text-[10px] uppercase tracking-wider text-zinc-500">System Monitor</div>
-              <div className="truncate font-medium">{liveSysSummary}</div>
-            </div>
-            <div className="hidden lg:block">
-              <div className="text-[10px] uppercase tracking-wider text-zinc-500">Project Bundle</div>
-              <div className="truncate font-medium">{PROJECT_FILES.length} files · wake: {APP_CONFIG.wake_word}</div>
+              <button
+                type="button"
+                onClick={() => setSourceOpen(true)}
+                className="px-3 py-1 rounded-full text-xs font-medium bg-[#0a1628]/72 border border-[#17325a] text-[#8da9d4] hover:text-white inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Code2 className="w-3 h-3" />
+                Source
+              </button>
             </div>
           </footer>
-        </main>
-      </div>
-
-      {/* Read-Only Transcript Modal */}
-      {openSession && (
-        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-xl border border-white/15 bg-[#0a0d12] p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold">{openSession.title}</h2>
-              <button type="button" onClick={() => setOpenSession(null)} className="cursor-pointer"><X className="w-4 h-4" /></button>
-            </div>
-            <pre className="text-xs text-zinc-300 whitespace-pre-wrap max-h-72 overflow-y-auto bg-black/60 rounded p-3 border border-white/10">
-              {openSession.lines.join('\n')}
-            </pre>
-          </div>
         </div>
       )}
 
-      {/* Memory & Mere Habits Drawer */}
-      {drawer === 'memory' && (
-        <aside className="fixed top-14 right-4 bottom-4 w-[min(360px,92vw)] z-30 rounded-xl bg-[#090b10]/95 border border-white/15 backdrop-blur-xl p-4 flex flex-col gap-3 overflow-y-auto">
+      {/* Hotspot detail drawer (Space Mode) */}
+      {onboardingDone && appMode === 'space' && hotspotDrawer && (
+        <aside className="fixed right-5 top-20 w-[min(320px,90vw)] z-20 office-glass p-4 space-y-3 shadow-2xl">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-medium">Memory &amp; Mere Habits</h2>
-            <button type="button" onClick={() => setDrawer(null)} className="cursor-pointer"><X className="w-4 h-4" /></button>
-          </div>
-          <div className="flex gap-2">
+            <h3 className="text-sm font-bold uppercase tracking-wider text-[#ffc247]">
+              {hotspotDrawer}
+            </h3>
             <button
               type="button"
-              onClick={() => setMemoryTab('memories')}
-              className="flex-1 py-1 text-xs rounded border cursor-pointer"
-              style={{ borderColor: memoryTab === 'memories' ? accent : 'rgba(255,255,255,0.14)', color: memoryTab === 'memories' ? accent : '#a1a1aa' }}
+              onClick={() => setHotspotDrawer(null)}
+              className="text-[#8da9d4] hover:text-white cursor-pointer"
             >
-              Memories ({memories.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setMemoryTab('habits')}
-              className="flex-1 py-1 text-xs rounded border cursor-pointer"
-              style={{ borderColor: memoryTab === 'habits' ? accent : 'rgba(255,255,255,0.14)', color: memoryTab === 'habits' ? accent : '#a1a1aa' }}
-            >
-              Mere habits ({habits.length})
+              <X className="w-4 h-4" />
             </button>
           </div>
-
-          {memoryTab === 'memories' ? (
-            <>
-              <p className="text-xs text-zinc-400">Voice only: say &ldquo;yaad rakhna …&rdquo; while mic is active. Full SQLite FTS5 graph runs in the Windows .exe.</p>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMemories([]);
-                    localStorage.removeItem('vayu_browser_memories');
-                  }}
-                  className="px-2.5 py-1 text-xs rounded border border-red-500/40 text-red-300 cursor-pointer"
-                >
-                  Wipe all
-                </button>
-              </div>
-              <div className="space-y-2">
-                {memories.length === 0 ? (
-                  <p className="text-xs text-zinc-500">No memories stored yet.</p>
-                ) : (
-                  memories.map((m) => (
-                    <div key={m.id} className="rounded border border-white/10 bg-black/50 p-2 text-xs flex justify-between gap-2">
-                      <span>[{m.category}] {m.content}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const next = memories.filter((x) => x.id !== m.id);
-                          setMemories(next);
-                          localStorage.setItem('vayu_browser_memories', JSON.stringify(next));
-                        }}
-                        className="text-zinc-500 hover:text-red-300 cursor-pointer"
-                      >
-                        ×
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-            </>
-          ) : (
-            <>
-              <p className="text-xs text-zinc-400">
-                Learning: <strong className="text-zinc-200">{habitEnabled ? 'ON (local only)' : 'OFF (default)'}</strong>.
-                Voice: &ldquo;meri aadatein dikhao&rdquo;, &ldquo;yeh aadat bhool jao&rdquo;, &ldquo;habit learning band karo&rdquo;, &ldquo;sab kuch clear karo&rdquo;.
-              </p>
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const blob = new Blob([JSON.stringify({ habits, habitEnabled }, null, 2)], { type: 'application/json' });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = 'vayu-habits.json';
-                    a.click();
-                    URL.revokeObjectURL(url);
-                  }}
-                  className="px-2.5 py-1 text-xs rounded border border-white/20 cursor-pointer"
-                >
-                  Export JSON
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHabits([]);
-                    try { localStorage.removeItem('vayu_browser_habits'); } catch { /* ignore */ }
-                  }}
-                  className="px-2.5 py-1 text-xs rounded border border-red-500/40 text-red-300 cursor-pointer"
-                >
-                  Wipe all
-                </button>
-              </div>
-              <div className="space-y-2">
-                {habits.length === 0 ? (
-                  <p className="text-xs text-zinc-500">
-                    Abhi koi habit pattern recorded nahi hai. Encrypted SQLite foreground tracking Windows .exe me opt-in ke baad chalta hai.
-                  </p>
-                ) : (
-                  habits.map((h) => (
-                    <div key={h.id} className="rounded border border-white/10 bg-black/50 p-2.5 text-xs space-y-1.5">
-                      <div className="flex justify-between gap-2">
-                        <span className="font-medium">{h.pinned ? '★ ' : ''}{h.label}</span>
-                        <span className="text-zinc-500">{h.count}x · {Math.round(h.confidence * 100)}%</span>
-                      </div>
-                      <div className="flex gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setHabits((prev) => prev.map((x) => (x.id === h.id ? { ...x, pinned: !x.pinned } : x)))}
-                          className="px-2 py-0.5 rounded border border-white/15 cursor-pointer"
-                        >
-                          {h.pinned ? 'Unpin' : 'Pin'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setHabits((prev) => prev.map((x) => (x.id === h.id ? { ...x, muted: !x.muted } : x)))}
-                          className="px-2 py-0.5 rounded border border-white/15 cursor-pointer"
-                        >
-                          {h.muted ? 'Unmute' : 'Mute'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setHabits((prev) => prev.filter((x) => x.id !== h.id))}
-                          className="px-2 py-0.5 rounded border border-red-500/40 text-red-300 cursor-pointer"
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </>
-          )}
-        </aside>
-      )}
-
-      {/* Settings Drawer (API Key boxes, opt-in usage pattern learning toggle, PIN pad) */}
-      {drawer === 'settings' && (
-        <aside className="fixed top-14 right-4 bottom-4 w-[min(360px,92vw)] z-30 rounded-xl bg-[#090b10]/95 border border-white/15 backdrop-blur-xl p-4 flex flex-col gap-3 overflow-y-auto">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-medium">Settings</h2>
-            <button type="button" onClick={() => setDrawer(null)} className="cursor-pointer"><X className="w-4 h-4" /></button>
-          </div>
-          <div className="rounded-lg border border-white/10 bg-black/50 p-3 space-y-2 text-xs">
-            <div className="flex items-center justify-between">
-              <strong className="font-medium">Usage pattern learning (local only)</strong>
-              <span className="text-[10px]" style={{ color: habitEnabled ? accent : '#71717a' }}>{habitEnabled ? 'ON' : 'OFF'}</span>
-            </div>
-            <label className="flex items-start gap-2 cursor-pointer text-zinc-200">
-              <input
-                type="checkbox"
-                checked={habitEnabled}
-                onChange={(e) => {
-                  const val = e.target.checked;
-                  setHabitEnabled(val);
-                  try { localStorage.setItem('vayu_habit_enabled', val ? '1' : '0'); } catch { /* ignore */ }
-                }}
-                className="mt-0.5"
-              />
-              <span>Main tumhare PC use karne ke tareeke se seekhun?</span>
-            </label>
-            <label className="flex items-start gap-2 cursor-pointer text-zinc-400">
-              <input
-                type="checkbox"
-                checked={habitAutoOpen}
-                onChange={(e) => setHabitAutoOpen(e.target.checked)}
-                className="mt-0.5"
-              />
-              <span>Auto-open routines (still announces before opening)</span>
-            </label>
-            <label className="flex items-center justify-between text-zinc-400">
-              <span>Max suggestions/day</span>
-              <input
-                type="number"
-                min={0}
-                max={10}
-                value={habitMaxSug}
-                onChange={(e) => setHabitMaxSug(Math.max(0, Math.min(10, Number(e.target.value) || 0)))}
-                className="w-14 rounded bg-zinc-950 border border-white/15 px-1.5 py-0.5 text-xs text-right"
-              />
-            </label>
-            <p className="text-[11px] text-zinc-400 leading-relaxed">
-              Record hota hai: app focus time, task category, repeated sequences, folder/file/domain (sirf domain).
-              Kabhi record NAHI hota: keystrokes, screen contents, private window titles, messages, passwords, clipboard, full URLs.
-              Default excluded: password managers, banking apps, incognito windows.
+          {hotspotDrawer === 'tasks' && (
+            <p className="text-xs text-[#b9d2f5]">
+              {agents.length === 0 ? 'No active tasks running right now.' : `${agents.length} task(s) in progress.`}
             </p>
-            <button
-              type="button"
-              onClick={() => { setMemoryTab('habits'); setDrawer('memory'); }}
-              className="px-2.5 py-1 text-[11px] rounded border border-white/20 cursor-pointer"
-            >
-              Open Mere habits
-            </button>
-          </div>
-          <div className="rounded-lg border border-white/10 bg-black/50 p-3 space-y-2">
-            <div className="text-xs font-medium">Gemini API Key (browser preview)</div>
-            <input
-              type="password"
-              value={geminiKey}
-              onChange={(e) => setGeminiKey(e.target.value)}
-              placeholder="Paste key"
-              className="w-full rounded bg-zinc-950 border border-white/15 px-2.5 py-1.5 text-xs"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                localStorage.setItem('vayu_preview_gemini_key', geminiKey.trim());
-                setKeyStatus('Saved in localStorage (desktop .exe uses DPAPI).');
-              }}
-              className="px-2.5 py-1 text-[11px] rounded border border-white/20 cursor-pointer"
-            >
-              Save
-            </button>
-          </div>
-          <div className="rounded-lg border border-white/10 bg-black/50 p-3 space-y-2">
-            <div className="text-xs font-medium">Claude API Key (browser preview)</div>
-            <input
-              type="password"
-              value={claudeKey}
-              onChange={(e) => setClaudeKey(e.target.value)}
-              placeholder="Paste key"
-              className="w-full rounded bg-zinc-950 border border-white/15 px-2.5 py-1.5 text-xs"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                localStorage.setItem('vayu_preview_claude_key', claudeKey.trim());
-                setKeyStatus('Saved in localStorage (desktop .exe uses DPAPI).');
-              }}
-              className="px-2.5 py-1 text-[11px] rounded border border-white/20 cursor-pointer"
-            >
-              Save
-            </button>
-          </div>
-          {keyStatus && <p className="text-xs" style={{ color: accent }}>{keyStatus}</p>}
+          )}
+          {hotspotDrawer === 'files' && (
+            <p className="text-xs text-[#b9d2f5]">
+              {PROJECT_FILES.length} real source files ready inside vayu-desktop-agent.zip.
+            </p>
+          )}
+          {hotspotDrawer === 'system' && (
+            <div className="space-y-1 text-xs text-[#b9d2f5]">
+              <div>CPU Threads: <strong>{realCores || 'N/A'}</strong></div>
+              <div>RAM Hint: <strong>{realRamGb ? `${realRamGb} GB` : 'N/A'}</strong></div>
+              <div>Screen: <strong>{window.screen.width}×{window.screen.height}</strong></div>
+              <div>Network: <strong>{realNet}</strong></div>
+            </div>
+          )}
+          {hotspotDrawer === 'connections' && (
+            <div className="space-y-1 text-xs text-[#b9d2f5]">
+              <div>Gemini API: <strong>{formatStatusChip(brainStates.gemini).text}</strong></div>
+              <div>Claude API: <strong>{formatStatusChip(brainStates.claude).text}</strong></div>
+              <div>Route: <strong>{brainRoute}</strong></div>
+              <div>Habit Learning: <strong>{habitEnabled ? 'ON (local)' : 'OFF (default)'}</strong></div>
+            </div>
+          )}
           <button
             type="button"
-            onClick={() => setPinModalOpen(true)}
-            className="w-full py-2 rounded-lg border border-white/20 text-xs inline-flex items-center justify-center gap-2 cursor-pointer"
+            onClick={() => {
+              setHotspotDrawer(null);
+              setAppMode('office');
+            }}
+            className="w-full py-1.5 rounded-[8px] text-xs font-semibold text-[#04070f] cursor-pointer"
+            style={{ backgroundColor: effectiveAccent }}
           >
-            <Lock className="w-3.5 h-3.5" />
-            Second-factor PIN pad
+            Open in Office Mode
           </button>
         </aside>
       )}
 
-      {/* Second-Factor PIN Pad Modal (Only appears when triggered) */}
+      {/* ===================== B) OFFICE MODE ===================== */}
+      {onboardingDone && appMode === 'office' && (
+        <div className="relative z-10 w-full h-full flex flex-col bg-[#04070f] text-[#e6f0ff] p-2.5 gap-2.5 overflow-hidden">
+          {/* Top Bar */}
+          <header className="office-glass h-12 px-3.5 flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-3 min-w-0">
+              <strong className="text-sm font-bold tracking-[0.14em] text-[#e6f0ff] truncate">
+                {DEFAULT_ASSISTANT_NAME} OS - AI OFFICE
+              </strong>
+              <span className="hidden md:inline text-xs text-[#7fa3d4] font-medium">{clock}</span>
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                className={`brain-badge cursor-pointer ${brainBadge.tone}`}
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{
+                    backgroundColor:
+                      brainBadge.tone === 'green'
+                        ? '#1fd1b2'
+                        : brainBadge.tone === 'amber'
+                          ? '#ffc247'
+                          : '#64748b',
+                  }}
+                />
+                {brainBadge.label}
+              </button>
+              <span
+                className="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold border"
+                style={{
+                  borderColor: `${effectiveAccent}77`,
+                  color: effectiveAccent,
+                  backgroundColor: `${effectiveAccent}1a`,
+                }}
+              >
+                {activePersona.name}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 text-[11px]">
+              <span className="hidden lg:inline text-[#8da9d4]">
+                CPU <strong className="text-[#e6f0ff]">{realCores || '—'}t</strong>
+              </span>
+              <span className="hidden lg:inline text-[#8da9d4]">
+                RAM <strong className="text-[#e6f0ff]">{realRamGb ? `${realRamGb}GB` : '—'}</strong>
+              </span>
+              <span className="hidden lg:inline text-[#8da9d4]">
+                Agents <strong className="text-[#ffc247]">{agents.length}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => setAppMode('space')}
+                className="px-2.5 py-1 rounded-[8px] border border-[#2f8bff]/60 bg-[#2f8bff]/15 text-[#e6f0ff] font-semibold cursor-pointer"
+              >
+                Space Mode
+              </button>
+              <button
+                type="button"
+                onClick={handleStop}
+                className="px-2.5 py-1 rounded-[8px] border border-white/15 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-[#ef3b3b]" />
+                Rok do
+              </button>
+              <button type="button" onClick={() => setRightTab('activity')} aria-label="Notifications" className="p-1.5 text-[#8da9d4] hover:text-white cursor-pointer">
+                <Bell className="w-4 h-4" />
+              </button>
+              <button type="button" onClick={() => setSettingsOpen(true)} aria-label="Settings" className="p-1.5 text-[#8da9d4] hover:text-white cursor-pointer">
+                <Settings className="w-4 h-4" />
+              </button>
+              <button type="button" onClick={() => setAppMode('space')} aria-label="Power" className="p-1.5 text-[#8da9d4] hover:text-[#ef3b3b] cursor-pointer">
+                <Power className="w-4 h-4" />
+              </button>
+            </div>
+          </header>
+
+          {/* Main 3-column body */}
+          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[196px_1fr_272px] gap-2.5 overflow-hidden">
+            {/* Left Nav */}
+            <aside className="hidden lg:flex office-glass flex-col p-2 gap-0.5 overflow-y-auto">
+              {officeNavItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeNav === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveNav(item.id);
+                      if (item.id === 'settings') setSettingsOpen(true);
+                      else setOfficeTab(item.tab);
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded-[7px] text-xs font-medium flex items-center gap-2 cursor-pointer transition-colors"
+                    style={{
+                      backgroundColor: active ? 'rgba(47,139,255,0.2)' : 'transparent',
+                      color: active ? '#e6f0ff' : '#8da9d4',
+                    }}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" style={{ color: active ? '#2f8bff' : '#6485b5' }} />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+
+              <div className="mt-auto pt-2 border-t border-[#17325a] space-y-1">
+                <div className="px-2 text-[10px] uppercase tracking-wider text-[#5c7ba6]">Quick create</div>
+                <button
+                  type="button"
+                  onClick={() => setOfficeTab('memory')}
+                  className="w-full px-2.5 py-1 rounded-[7px] text-xs text-left text-[#b9d2f5] hover:bg-white/5 cursor-pointer"
+                >
+                  + Memory view
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOnboardingDone(false)}
+                  className="w-full px-2.5 py-1 rounded-[7px] text-xs text-left text-[#8da9d4] hover:bg-white/5 cursor-pointer"
+                >
+                  Replay 14-step setup
+                </button>
+              </div>
+            </aside>
+
+            {/* Center Panel: Tabs (Office View | List View | Memory) */}
+            <main className="office-glass flex flex-col p-2.5 gap-2.5 min-h-0 overflow-hidden">
+              <div className="flex items-center justify-between gap-2 shrink-0">
+                <div className="inline-flex items-center gap-1 bg-[#060f1d] p-0.5 rounded-[8px] border border-[#17325a]">
+                  {(
+                    [
+                      ['office', 'Office View'],
+                      ['list', 'List View'],
+                      ['memory', 'Memory'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setOfficeTab(id)}
+                      className="px-3 py-1 rounded-[6px] text-xs font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: officeTab === id ? '#2f8bff' : 'transparent',
+                        color: officeTab === id ? '#04070f' : '#8da9d4',
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {PERSONAS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      title={`Switch to ${p.name}`}
+                      onClick={() => switchTo(p, true)}
+                      className="w-4 h-4 rounded-full cursor-pointer transition-transform hover:scale-110"
+                      style={{
+                        backgroundColor: p.theme.accent,
+                        boxShadow: p.id === activePersona.id ? `0 0 0 2px #04070f, 0 0 0 3.5px ${p.theme.accent}` : undefined,
+                      }}
+                    />
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-hidden">
+                {officeTab === 'office' && (
+                  <PixelOfficeCanvas
+                    assistantName={activePersona.name}
+                    accentHex={effectiveAccent}
+                    agents={agents}
+                  />
+                )}
+                {officeTab === 'list' && (
+                  <div className="h-full overflow-y-auto space-y-2 pr-1">
+                    {agents.length === 0 ? (
+                      <div className="h-full flex flex-col items-center justify-center text-center gap-2 text-xs text-[#7fa3d4]">
+                        <Activity className="w-6 h-6 text-[#2f8bff]" />
+                        <p>No active agents running. Speak a voice command using the mic button.</p>
+                      </div>
+                    ) : (
+                      agents.map((a) => (
+                        <div key={a.id} className="rounded-[8px] border border-[#17325a] bg-[#07101f] p-3 flex items-center justify-between gap-3">
+                          <div>
+                            <div className="text-sm font-semibold" style={{ color: a.color }}>{a.name}</div>
+                            <div className="text-xs text-[#cbd5e1]">{a.action}</div>
+                          </div>
+                          <span className="text-[11px] uppercase px-2 py-0.5 rounded border border-[#17325a] text-[#ffc247]">
+                            {a.status}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+                {officeTab === 'memory' && (
+                  <NeuralMemoryCanvas
+                    assistantName={activePersona.name}
+                    accentHex={effectiveAccent}
+                    memories={memories}
+                    conversationCount={sessions.length}
+                    habits={habits}
+                    habitEnabled={habitEnabled}
+                    onToggleHabitEnabled={handleHabitToggle}
+                    onUpdateMemory={(id, content, category: MemoryType) => {
+                      persistMemories(memories.map((m) => (m.id === id ? { ...m, content, category } : m)));
+                    }}
+                    onDeleteMemory={(id) => persistMemories(memories.filter((m) => m.id !== id))}
+                    onWipeMemories={() => persistMemories([])}
+                    onToggleHabitPin={(id) => persistHabits(habits.map((h) => (h.id === id ? { ...h, pinned: !h.pinned } : h)))}
+                    onToggleHabitMute={(id) => persistHabits(habits.map((h) => (h.id === id ? { ...h, muted: !h.muted } : h)))}
+                    onDeleteHabit={(id) => persistHabits(habits.filter((h) => h.id !== id))}
+                    onWipeHabits={() => persistHabits([])}
+                    onExportHabits={handleExportHabits}
+                  />
+                )}
+              </div>
+            </main>
+
+            {/* Right Panel: Agent Chat & Activity (READ-ONLY voice transcript + mic button, NO text input) */}
+            <aside className="hidden lg:flex office-glass flex-col p-2.5 gap-2 min-h-0 overflow-hidden">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-bold tracking-wider uppercase text-[#e6f0ff]">
+                  Agent Chat &amp; Activity
+                </h2>
+                <button
+                  type="button"
+                  onClick={toggleMic}
+                  aria-label="Toggle voice mic"
+                  className="p-1.5 rounded-[7px] border border-[#17325a] cursor-pointer"
+                  style={{ color: muted ? '#8da9d4' : '#1fd1b2' }}
+                >
+                  {muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+              <div className="flex gap-1 bg-[#060f1d] p-0.5 rounded-[7px] border border-[#17325a]">
+                <button
+                  type="button"
+                  onClick={() => setRightTab('chat')}
+                  className="flex-1 py-1 rounded-[5px] text-[11px] font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: rightTab === 'chat' ? 'rgba(47,139,255,0.28)' : 'transparent',
+                    color: rightTab === 'chat' ? '#e6f0ff' : '#8da9d4',
+                  }}
+                >
+                  Team Chat
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRightTab('activity')}
+                  className="flex-1 py-1 rounded-[5px] text-[11px] font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: rightTab === 'activity' ? 'rgba(47,139,255,0.28)' : 'transparent',
+                    color: rightTab === 'activity' ? '#e6f0ff' : '#8da9d4',
+                  }}
+                >
+                  Activity
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto space-y-1.5 text-xs pr-1">
+                {rightTab === 'chat' ? (
+                  latestLines.length === 0 ? (
+                    <p className="text-[#6d8db8] text-[11px] leading-relaxed">
+                      Read-only voice transcript. Tap the mic button to speak — there is intentionally no text chat box.
+                    </p>
+                  ) : (
+                    latestLines.map((line, i) => (
+                      <div key={i} className="rounded-[7px] border border-[#17325a] bg-[#07101f] px-2.5 py-1.5 text-[11px] text-[#dbeafe]">
+                        {line}
+                      </div>
+                    ))
+                  )
+                ) : activityLog.length === 0 ? (
+                  <p className="text-[#6d8db8] text-[11px]">No recent events yet.</p>
+                ) : (
+                  activityLog.map((ev, i) => (
+                    <div key={i} className="text-[11px] text-[#9cb8df] border-b border-[#17325a]/60 pb-1">
+                      {ev}
+                    </div>
+                  ))
+                )}
+              </div>
+            </aside>
+          </div>
+
+          {/* Bottom 3 Glass Panels: File Manager | Task Manager | System Monitor */}
+          <footer className="grid grid-cols-1 md:grid-cols-3 gap-2.5 shrink-0">
+            <div className="office-glass p-2.5 flex flex-col gap-1.5 h-[96px]">
+              <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-[#7fa3d4]">
+                <span>File Manager</span>
+                <button type="button" onClick={handleDownloadZip} className="text-[#2f8bff] cursor-pointer">
+                  .zip
+                </button>
+              </div>
+              <div className="text-xs text-[#cbd5e1] truncate">
+                {PROJECT_FILES.length} source files bundled (Electron + Python + Renderer)
+              </div>
+              <div className="text-[11px] text-[#6d8db8] truncate">
+                Generated docs (.docx/.xlsx/.pptx/.pdf) appear in Windows .exe.
+              </div>
+            </div>
+
+            <div className="office-glass p-2.5 flex flex-col gap-1.5 h-[96px]">
+              <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-[#7fa3d4]">
+                <span>Task Manager</span>
+                <div className="flex gap-1">
+                  {(['all', 'working', 'waiting', 'done'] as TaskFilter[]).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setTaskFilter(f)}
+                      className="px-1.5 rounded text-[10px] cursor-pointer"
+                      style={{
+                        backgroundColor: taskFilter === f ? 'rgba(47,139,255,0.28)' : 'transparent',
+                        color: taskFilter === f ? '#e6f0ff' : '#6d8db8',
+                      }}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="text-xs text-[#cbd5e1]">
+                {filteredTasks.length === 0 ? '0 tasks in this filter.' : `${filteredTasks.length} task(s): ${filteredTasks[0].action}`}
+              </div>
+            </div>
+
+            <div className="office-glass p-2.5 flex flex-col gap-1 h-[96px]">
+              <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-[#7fa3d4]">
+                <span>System Monitor</span>
+                <span className="text-[#1fd1b2]">{realNet}</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 items-center flex-1">
+                <div>
+                  <div className="text-[10px] text-[#7fa3d4]">
+                    JS Heap {memHistory.length > 0 ? `${memHistory[memHistory.length - 1]}%` : 'N/A'}
+                  </div>
+                  <Sparkline data={memHistory.length > 0 ? memHistory : [0, 0]} color="#2f8bff" />
+                </div>
+                <div>
+                  <div className="text-[10px] text-[#7fa3d4]">
+                    Render FPS {fpsHistory.length > 0 ? fpsHistory[fpsHistory.length - 1] : '—'}
+                  </div>
+                  <Sparkline data={fpsHistory.length > 0 ? fpsHistory : [0, 0]} color="#1fd1b2" />
+                </div>
+              </div>
+            </div>
+          </footer>
+        </div>
+      )}
+
+      {/* Settings Drawer (API keys, Habit Learning toggle, PIN pad) */}
+      {settingsOpen && (
+        <aside className="fixed top-14 right-4 bottom-4 w-[min(360px,92vw)] z-40 office-glass p-4 flex flex-col gap-3 overflow-y-auto shadow-2xl">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-[#e6f0ff]">Settings</h2>
+            <button type="button" onClick={() => setSettingsOpen(false)} className="cursor-pointer text-[#8da9d4]">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="rounded-[8px] border border-[#17325a] bg-[#060f1d] p-3 space-y-2 text-xs">
+            <div className="flex items-center justify-between">
+              <strong className="font-semibold">Usage pattern learning (local)</strong>
+              <span style={{ color: habitEnabled ? '#1fd1b2' : '#7fa3d4' }}>{habitEnabled ? 'ON' : 'OFF'}</span>
+            </div>
+            <label className="flex items-start gap-2 cursor-pointer text-[#dbeafe]">
+              <input
+                type="checkbox"
+                checked={habitEnabled}
+                onChange={(e) => handleHabitToggle(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>Main tumhare PC use karne ke tareeke se seekhun?</span>
+            </label>
+            <p className="text-[11px] text-[#7fa3d4] leading-relaxed">
+              Record hota hai: app focus time, task category, routines, domain only.
+              Kabhi record NAHI hota: keystrokes, screen contents, private titles, messages, passwords, clipboard, full URLs.
+            </p>
+          </div>
+
+          <div className="rounded-[8px] border border-[#17325a] bg-[#060f1d] p-3 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <strong className="font-semibold">Gemini API</strong>
+              <span className={formatStatusChip(brainStates.gemini).cls}>
+                {formatStatusChip(brainStates.gemini).text}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type={showGeminiKey ? 'text' : 'password'}
+                value={geminiKey}
+                onChange={(e) => setGeminiKey(e.target.value)}
+                onPaste={(e) => {
+                  const p = e.clipboardData.getData('text').trim();
+                  if (p) window.setTimeout(() => void connectProvider('gemini', p), 50);
+                }}
+                placeholder="Paste Gemini API key"
+                className="flex-1 min-w-0 rounded bg-[#04070f] border border-[#17325a] px-2.5 py-1.5 text-xs"
+              />
+              <button
+                type="button"
+                aria-label="Toggle Gemini key"
+                onClick={() => setShowGeminiKey((v) => !v)}
+                className="p-1.5 rounded border border-[#17325a] text-[#9cb8df] cursor-pointer"
+              >
+                {showGeminiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={brainStates.gemini.state === 'connecting'}
+                onClick={() => void connectProvider('gemini', geminiKey)}
+                className="gold-btn"
+              >
+                {brainStates.gemini.state === 'connecting'
+                  ? 'Connecting…'
+                  : brainStates.gemini.state === 'failed'
+                    ? 'Retry'
+                    : 'Connect'}
+              </button>
+              <span className="text-[10px] text-[#7fa3d4]">
+                {brainStates.gemini.checkedAt ? `Checked ${brainStates.gemini.checkedAt}` : 'Not checked'}
+              </span>
+            </div>
+            {brainStates.gemini.models.length > 0 && (
+              <div className="space-y-1.5 pt-1 border-t border-[#17325a]/60">
+                <label className="block text-[10px] text-[#8da9d4]">
+                  Text model (from list-models)
+                  <select
+                    value={selectedGeminiModel || brainStates.gemini.model}
+                    onChange={(e) => setSelectedGeminiModel(e.target.value)}
+                    className="mt-0.5 w-full rounded bg-[#04070f] border border-[#17325a] px-2 py-1 text-[11px]"
+                  >
+                    {brainStates.gemini.models.map((m) => (
+                      <option key={m} value={m}>{m}</option>
+                    ))}
+                  </select>
+                </label>
+                {brainStates.gemini.liveModels && brainStates.gemini.liveModels.length > 0 && (
+                  <label className="block text-[10px] text-[#8da9d4]">
+                    Live voice model (bidiGenerateContent)
+                    <select
+                      value={selectedGeminiLiveModel || brainStates.gemini.liveModel || ''}
+                      onChange={(e) => setSelectedGeminiLiveModel(e.target.value)}
+                      className="mt-0.5 w-full rounded bg-[#04070f] border border-[#17325a] px-2 py-1 text-[11px]"
+                    >
+                      {brainStates.gemini.liveModels.map((m) => (
+                        <option key={m} value={m}>{m}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-[8px] border border-[#17325a] bg-[#060f1d] p-3 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <strong className="font-semibold">Claude API</strong>
+              <span className={formatStatusChip(brainStates.claude).cls}>
+                {formatStatusChip(brainStates.claude).text}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type={showClaudeKey ? 'text' : 'password'}
+                value={claudeKey}
+                onChange={(e) => setClaudeKey(e.target.value)}
+                onPaste={(e) => {
+                  const p = e.clipboardData.getData('text').trim();
+                  if (p) window.setTimeout(() => void connectProvider('claude', p), 50);
+                }}
+                placeholder="Paste Claude API key"
+                className="flex-1 min-w-0 rounded bg-[#04070f] border border-[#17325a] px-2.5 py-1.5 text-xs"
+              />
+              <button
+                type="button"
+                aria-label="Toggle Claude key"
+                onClick={() => setShowClaudeKey((v) => !v)}
+                className="p-1.5 rounded border border-[#17325a] text-[#9cb8df] cursor-pointer"
+              >
+                {showClaudeKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={brainStates.claude.state === 'connecting'}
+                onClick={() => void connectProvider('claude', claudeKey)}
+                className="gold-btn"
+              >
+                {brainStates.claude.state === 'connecting'
+                  ? 'Connecting…'
+                  : brainStates.claude.state === 'failed'
+                    ? 'Retry'
+                    : 'Connect'}
+              </button>
+              <span className="text-[10px] text-[#7fa3d4]">
+                {brainStates.claude.checkedAt ? `Checked ${brainStates.claude.checkedAt}` : 'Not checked'}
+              </span>
+            </div>
+            {brainStates.claude.models.length > 0 && (
+              <label className="block text-[10px] text-[#8da9d4]">
+                Claude model
+                <select
+                  value={selectedClaudeModel || brainStates.claude.model}
+                  onChange={(e) => setSelectedClaudeModel(e.target.value)}
+                  className="mt-0.5 w-full rounded bg-[#04070f] border border-[#17325a] px-2 py-1 text-[11px]"
+                >
+                  {brainStates.claude.models.map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+
+          <div className="rounded-[8px] border border-[#17325a] bg-[#060f1d] p-3 space-y-2 text-xs">
+            <div className="flex items-center justify-between">
+              <strong className="font-semibold">Voice Lock</strong>
+              <span className="text-[#ffc247] font-semibold">Threshold {voiceThreshold.toFixed(2)}</span>
+            </div>
+            <input
+              type="range"
+              min="0.50"
+              max="0.95"
+              step="0.01"
+              value={voiceThreshold}
+              onChange={(e) => setVoiceThreshold(Number(e.target.value))}
+              className="w-full"
+            />
+            <button
+              type="button"
+              onClick={async () => {
+                setVoiceTestStatus('Listening (echoCancellation: false)…');
+                try {
+                  const stream = await navigator.mediaDevices.getUserMedia({
+                    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+                  });
+                  const ctx = new AudioContext();
+                  const src = ctx.createMediaStreamSource(stream);
+                  const analyser = ctx.createAnalyser();
+                  analyser.fftSize = 2048;
+                  src.connect(analyser);
+                  const buf = new Float32Array(analyser.fftSize);
+                  await new Promise((r) => setTimeout(r, 900));
+                  analyser.getFloatTimeDomainData(buf);
+                  stream.getTracks().forEach((t) => t.stop());
+                  await ctx.close();
+                  const check = validateVoiceSample(buf);
+                  if (!check.ok || check.rms === 0) {
+                    const msg = check.rms === 0
+                      ? 'Voice model load nahi hua — backup PIN use karo.'
+                      : `Reject: ${check.reason}`;
+                    setVoiceTestStatus(msg);
+                    appendDiag(`[voice_lock] ${msg}`);
+                    if (check.rms === 0) setPinModalOpen(true);
+                  } else {
+                    const msg = `Mic live · RMS ${check.rms.toFixed(3)} (DPAPI speaker sim runs in .exe)`;
+                    setVoiceTestStatus(msg);
+                    appendDiag(`[voice_lock] ${msg}`);
+                  }
+                } catch {
+                  setVoiceTestStatus('Mic blocked ya unavailable — backup PIN use karo.');
+                  appendDiag('[voice_lock] mic unavailable during self-test');
+                }
+              }}
+              className="w-full py-1.5 rounded-[7px] border border-[#ffc247]/60 text-[#ffc247] text-xs font-semibold cursor-pointer hover:bg-[#ffc247]/10"
+            >
+              Test my voice
+            </button>
+            {voiceTestStatus && <p className="text-[11px] text-[#9cb8df]">{voiceTestStatus}</p>}
+          </div>
+
+          <div className="rounded-[8px] border border-[#17325a] bg-[#060f1d] p-3 space-y-2 text-xs">
+            <div className="flex items-center justify-between">
+              <strong className="font-semibold">Voice Picker (Gemini prebuilt)</strong>
+              <span className="text-[10px] text-[#7fa3d4]">Pick by ear</span>
+            </div>
+            <div className="space-y-1.5">
+              {PERSONAS.map((p) => {
+                const chosenVoice = personaVoices[p.id] || p.voice;
+                return (
+                  <div key={p.id} className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold min-w-[48px]" style={{ color: p.theme.accent }}>
+                      {p.name}
+                    </span>
+                    <select
+                      aria-label={`Voice for ${p.name}`}
+                      value={chosenVoice}
+                      onChange={(e) => {
+                        const next = { ...personaVoices, [p.id]: e.target.value };
+                        setPersonaVoices(next);
+                        try {
+                          localStorage.setItem('vayu_persona_voices', JSON.stringify(next));
+                        } catch {
+                          // ignore
+                        }
+                        appendDiag(`[voice_picker] ${p.id} voice → ${e.target.value}`);
+                      }}
+                      className="flex-1 min-w-0 rounded bg-[#04070f] border border-[#17325a] px-2 py-1 text-[11px]"
+                    >
+                      {GEMINI_PREBUILT_VOICES.map((v) => (
+                        <option key={v} value={v}>
+                          {v}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => previewPersonaVoice(p, chosenVoice)}
+                      className="px-2 py-1 rounded border border-[#17325a] text-[10.5px] hover:border-[#ffc247] text-[#e6f0ff] cursor-pointer"
+                    >
+                      Preview
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="pt-1.5 border-t border-[#17325a]/60">
+              <div className="text-[10px] text-[#7fa3d4] mb-1">Preview any voice:</div>
+              <div className="flex flex-wrap gap-1">
+                {GEMINI_PREBUILT_VOICES.map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => previewPersonaVoice(activePersona, v)}
+                    className="px-2 py-0.5 rounded border border-[#17325a] bg-[#04070f] text-[10px] text-[#b9d2f5] hover:border-[#ffc247] cursor-pointer"
+                  >
+                    ▶ {v}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {voicePreviewNote && <p className="text-[10.5px] text-[#ffc247]">{voicePreviewNote}</p>}
+          </div>
+
+          <div className="rounded-[8px] border border-[#17325a] bg-[#060f1d] p-3 space-y-2 text-xs">
+            <div className="flex items-center justify-between">
+              <strong className="font-semibold">Recent actions</strong>
+              <span className="text-[10px] text-[#7fa3d4]">{recentActions.length}</span>
+            </div>
+            <div className="diag-log" style={{ maxHeight: 96 }}>
+              {recentActions.length === 0
+                ? 'No actions yet. Say "Notepad kholo" via Mic (Windows .exe opens real Notepad via Full-access helper).'
+                : recentActions
+                    .map((a) => `[${a.time}] ${a.persona} · ${a.action} (${a.status}) — ${a.detail}`)
+                    .join('\n')}
+            </div>
+          </div>
+
+          <div className="rounded-[8px] border border-[#17325a] bg-[#060f1d] p-3 space-y-2 text-xs">
+            <div className="flex items-center justify-between">
+              <strong className="font-semibold">Diagnostics (scrubbed)</strong>
+              <button
+                type="button"
+                onClick={() => setDiagnosticsLog([])}
+                className="text-[10px] text-[#7fa3d4] hover:text-white cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+            <div className="diag-log">
+              {diagnosticsLog.length === 0
+                ? 'No events logged yet. Desktop .exe writes to %APPDATA%\\Vayu\\logs\\vayu.log.'
+                : diagnosticsLog.join('\n')}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setPinModalOpen(true)}
+            className="w-full py-2 rounded-[8px] border border-[#17325a] text-xs inline-flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <Lock className="w-3.5 h-3.5" />
+            Second-factor PIN pad
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsOpen(false);
+              setOnboardingDone(false);
+            }}
+            className="w-full py-2 rounded-[8px] border border-[#17325a] text-xs text-[#8da9d4] cursor-pointer"
+          >
+            Replay 14-step onboarding
+          </button>
+
+          <div className="text-[11px] text-[#6d8db8] text-center">
+            {PROJECT_FILES.length} files · wake: {APP_CONFIG.wake_word} · route: {brainRoute}
+          </div>
+        </aside>
+      )}
+
+      {/* Second-Factor PIN Pad Modal */}
       {pinModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-          <div className="w-full max-w-xs rounded-xl border border-white/15 bg-[#0a0d12] p-5 space-y-3">
-            <h3 className="text-sm font-semibold">Second-Factor PIN</h3>
+          <div className="w-full max-w-xs office-glass p-5 space-y-3">
+            <h3 className="text-sm font-bold">Second-Factor PIN</h3>
             <input
               type="password"
               inputMode="numeric"
@@ -979,11 +1697,15 @@ export default function App() {
               value={pinValue}
               onChange={(e) => setPinValue(e.target.value.replace(/\D/g, ''))}
               placeholder="4–8 digits"
-              className="w-full rounded bg-black border border-white/15 px-3 py-2 text-center tracking-widest text-sm"
+              className="w-full rounded bg-[#04070f] border border-[#17325a] px-3 py-2 text-center tracking-widest text-sm"
             />
-            {pinStatus && <p className="text-xs text-zinc-400">{pinStatus}</p>}
+            {pinStatus && <p className="text-xs text-[#9cb8df]">{pinStatus}</p>}
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setPinModalOpen(false)} className="px-3 py-1.5 text-xs rounded border border-white/15 cursor-pointer">
+              <button
+                type="button"
+                onClick={() => setPinModalOpen(false)}
+                className="px-3 py-1.5 text-xs rounded border border-[#17325a] cursor-pointer"
+              >
                 Close
               </button>
               <button
@@ -996,8 +1718,8 @@ export default function App() {
                   setPinStatus('PIN format verified (Windows DPAPI scrypt hash runs in .exe).');
                   setPinValue('');
                 }}
-                className="px-3 py-1.5 text-xs font-medium rounded text-black cursor-pointer"
-                style={{ backgroundColor: accent }}
+                className="px-3 py-1.5 text-xs font-bold rounded text-[#04070f] cursor-pointer"
+                style={{ backgroundColor: effectiveAccent }}
               >
                 Verify
               </button>
@@ -1006,7 +1728,7 @@ export default function App() {
         </div>
       )}
 
-      <SourceDrawer open={sourceOpen} accent={accent} onClose={() => setSourceOpen(false)} />
+      <SourceDrawer open={sourceOpen} accent={effectiveAccent} onClose={() => setSourceOpen(false)} />
     </div>
   );
 }

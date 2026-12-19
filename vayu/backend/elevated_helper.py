@@ -57,6 +57,21 @@ def _execute_elevated(action: str, args: Dict[str, Any]) -> Dict[str, Any]:
     if action == "ping":
         return {"ok": True, "state": "idle"}
 
+    if action == "open_app":
+        raw_app = str(args.get("app") or args.get("name") or "").strip().lower()
+        app_map = {
+            "notepad": ["notepad.exe"],
+            "calculator": ["calc.exe"],
+            "calc": ["calc.exe"],
+            "paint": ["mspaint.exe"],
+            "explorer": ["explorer.exe"],
+        }
+        cmd = app_map.get(raw_app)
+        if not cmd:
+            return {"ok": False, "error": f"App '{raw_app}' is not in the elevated allowlist."}
+        proc = subprocess.Popen(cmd, shell=False)
+        return {"ok": True, "app": raw_app, "pid": proc.pid, "command": cmd[0]}
+
     if action == "delete_path":
         raw_path = str(args.get("path", "")).strip()
         if not raw_path:

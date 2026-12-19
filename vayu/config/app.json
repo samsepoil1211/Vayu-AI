@@ -20,7 +20,7 @@
     }
   },
   "voice_auth": {
-    "default_strictness": 0.76,
+    "default_strictness": 0.70,
     "min_samples": 3,
     "pin_unlock_minutes": 15,
     "reject_cooldown_sec": 8
@@ -42,9 +42,9 @@
     "call_processes": ["zoom.exe", "teams.exe", "ms-teams.exe", "slack.exe", "discord.exe", "webex.exe", "skype.exe"]
   },
   "models": {
-    "gemini_text": "gemini-helium",
-    "gemini_live": "models/gemini-4-live",
-    "claude_text": "claude-sonnet-4-20250514",
+    "gemini_text": "gemini-2.5-flash",
+    "gemini_live": "models/gemini-2.5-flash-native-audio-preview-12-2025",
+    "claude_text": "claude-sonnet-5-5",
     "vad_url": "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx",
     "speaker_url": "https://github.com/resemble-ai/Resemblyzer/raw/master/resemblyzer/pretrained.pt"
   }

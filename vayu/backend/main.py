@@ -15,7 +15,15 @@ import pyautogui
 import websockets
 
 from agent_engine import AgentTaskState, get_today_summary, log_agent_action, requires_ask_first
-from brain import PROVIDER_LABELS, call_brain_with_fallback, test_provider_connection
+from brain import (
+    DEFAULT_CLAUDE_TEXT,
+    DEFAULT_GEMINI_LIVE,
+    DEFAULT_GEMINI_TEXT,
+    PROVIDER_LABELS,
+    call_brain_with_fallback,
+    connect_provider,
+    test_provider_connection,
+)
 from elevated_helper import send_pipe_request
 from habits import (
     DEFAULT_EXCLUSIONS,
@@ -48,7 +56,15 @@ from memory import (
     load_owner_memory,
     remove_memory_item,
 )
-from security import load_app_config, load_settings, log_crash, save_settings
+from security import (
+    load_app_config,
+    load_settings,
+    log_crash,
+    log_event,
+    read_recent_logs,
+    save_model_config,
+    save_settings,
+)
 from system_scan import (
     check_windows_supported,
     detect_claude_cli,
@@ -69,6 +85,7 @@ from voice_auth import (
     cosine_similarity,
     download_speaker_model,
     extract_embedding,
+    get_embedding_backend_name,
     hash_pin,
     is_speaker_model_ready,
     verify_pin,
@@ -77,6 +94,7 @@ from voice_auth import (
 PORT = int(os.environ.get("VAYU_PORT", "8765"))
 AUTH_TOKEN = os.environ.get("VAYU_TOKEN", "")
 PERSONAS_DIR = Path(os.environ.get("VAYU_PERSONAS_DIR") or (Path(__file__).resolve().parent.parent / "personas"))
+GEMINI_PREBUILT_VOICES = ["Aoede", "Kore", "Leda", "Zephyr", "Puck", "Charon", "Fenrir", "Orus"]
 
 
 def load_personas() -> List[Dict[str, Any]]:
@@ -135,6 +153,11 @@ class VayuServer:
         self.full_access_state: str = "OFF"
 
         self.claude_cli_found = bool(detect_claude_cli())
+        self.brain_states: Dict[str, Dict[str, Any]] = {
+            "gemini": {"provider": "gemini", "state": "idle", "model": "", "live_model": "", "models": [], "live_models": [], "latency_ms": 0, "reason": "", "checked_at": ""},
+            "claude": {"provider": "claude", "state": "idle", "model": "", "models": [], "latency_ms": 0, "reason": "", "checked_at": ""},
+            "claude_code": {"provider": "claude_code", "state": "idle", "model": "", "models": [], "latency_ms": 0, "reason": "", "checked_at": ""},
+        }
         self.tool_registry = build_tool_registry()
         self.active_persona = (
             find_persona(self.personas, self.settings.get("default_persona", self.app_cfg.get("default_persona", "jarvis")))
@@ -171,12 +194,13 @@ class VayuServer:
             "agent_max_seconds": int(self.settings.get("agent_max_seconds", 120)),
             "ask_first_private": bool(self.settings.get("ask_first_private", True)),
             "ask_first_send": bool(self.settings.get("ask_first_send", True)),
-            "voice_strictness": float(self.settings.get("voice_strictness", 0.76)),
+            "voice_strictness": float(self.settings.get("voice_strictness", 0.70)),
             "wake_word": self.app_cfg.get("wake_word", "vayu"),
             "has_gemini_key": bool(self.runtime_keys.get("gemini_key")),
             "has_claude_key": bool(self.runtime_keys.get("claude_key")),
             "has_voice_profile": bool(self.owner_embedding),
             "has_voice_profile_2": bool(self.owner_embedding_2),
+            "voice_backend": get_embedding_backend_name(),
             "has_pin": bool(self.pin_hash),
             "pin_unlocked": time.time() < self.pin_unlocked_until,
             "full_access_on": bool(self.elevated_pipe and self.elevated_token),
@@ -185,6 +209,14 @@ class VayuServer:
             "vad_ready": is_vad_ready(),
             "speaker_model_ready": is_speaker_model_ready(),
             "brain_warm": bool(self.live and self.live.is_warm()),
+            "brain_states": self.brain_states,
+            "available_voices": GEMINI_PREBUILT_VOICES,
+            "persona_voices": dict(self.settings.get("persona_voices") or {}),
+            "models": {
+                "gemini_text": str(self.app_cfg.get("models", {}).get("gemini_text", DEFAULT_GEMINI_TEXT)),
+                "gemini_live": str(self.app_cfg.get("models", {}).get("gemini_live", f"models/{DEFAULT_GEMINI_LIVE}")),
+                "claude_text": str(self.app_cfg.get("models", {}).get("claude_text", DEFAULT_CLAUDE_TEXT)),
+            },
             "owner_name": str(self.settings.get("owner_name", "")),
             "followups_enabled": bool(self.settings.get("followups_enabled", True)),
             "max_checkins_per_day": int(self.settings.get("max_checkins_per_day", 3)),
@@ -251,29 +283,70 @@ class VayuServer:
         finally:
             await self._set_full_access_status("ON (idle)" if self.elevated_pipe else "OFF")
 
-    def _is_voice_authorized(self, pcm16_b64: str) -> tuple[bool, float]:
+    def _is_voice_authorized(self, pcm16_b64: str) -> tuple[bool, float, str]:
         if (not self.owner_embedding and not self.owner_embedding_2) or time.time() < self.pin_unlocked_until:
-            return True, 1.0
+            return True, 1.0, ""
         emb = extract_embedding(pcm16_b64)
         if emb is None:
-            return False, 0.0
+            return False, 0.0, "Voice model load nahi hua"
         sims: List[float] = []
         if self.owner_embedding:
             sims.append(cosine_similarity(emb, self.owner_embedding))
         if self.owner_embedding_2:
             sims.append(cosine_similarity(emb, self.owner_embedding_2))
         best = max(sims) if sims else 0.0
-        threshold = float(self.settings.get("voice_strictness", 0.76))
-        return best >= threshold, round(best, 3)
+        if best <= 0.0:
+            return False, 0.0, "Voice model load nahi hua"
+        threshold = float(self.settings.get("voice_strictness", 0.70))
+        return best >= threshold, round(best, 3), ""
 
-    async def _handle_voice_rejection(self, sim: float) -> None:
+    async def _handle_voice_rejection(self, sim: float, err_reason: str = "") -> None:
+        if sim <= 0.0 or err_reason:
+            detail = err_reason or "Voice model load nahi hua"
+            log_event("voice_auth", f"Embedding error (sim={sim}): {detail} — PIN fallback required", level="ERROR")
+            await self.send({"type": "voice_error", "similarity": 0.0, "message": f"{detail} — backup PIN use karo."})
+            return
         log_agent_action("voice_auth", "blocked", f"Non-owner voice rejected (sim={sim})")
+        log_event("voice_auth", f"Non-owner voice rejected (sim={sim})", level="WARN")
         cooldown = float(self.app_cfg.get("voice_auth", {}).get("reject_cooldown_sec", 8))
         now = time.time()
         if now - self.last_reject_ts >= cooldown:
             self.last_reject_ts = now
-            msg = "Yeh aawaz meri owner ki nahi hai."
+            msg = f"Yeh aawaz meri owner ki nahi hai (score={sim:.2f})."
             await self.send({"type": "voice_rejected", "similarity": sim, "message": msg})
+
+    async def _emit_brain_status(self, provider: str, payload: Dict[str, Any]) -> None:
+        st = {**self.brain_states.get(provider, {}), "provider": provider, **payload}
+        self.brain_states[provider] = st
+        await self.send({"type": "brain_status", **st})
+
+    async def _connect_and_broadcast(self, provider: str, api_key: str = "") -> Dict[str, Any]:
+        await self._emit_brain_status(provider, {"state": "connecting", "reason": ""})
+        res = await asyncio.to_thread(connect_provider, provider, api_key)
+        self.app_cfg = load_app_config()
+        if res.get("ok"):
+            await self._emit_brain_status(provider, {
+                "state": "connected",
+                "model": res.get("model", ""),
+                "live_model": res.get("live_model", ""),
+                "models": res.get("models", []),
+                "live_models": res.get("live_models", []),
+                "latency_ms": res.get("latency_ms", 0),
+                "reason": "",
+                "checked_at": res.get("checked_at", ""),
+            })
+            if provider == "gemini" and self.runtime_keys.get("gemini_key"):
+                asyncio.create_task(self._reconnect_live(self.active_persona, greet=False))
+        else:
+            await self._emit_brain_status(provider, {
+                "state": "failed",
+                "model": "",
+                "latency_ms": res.get("latency_ms", 0),
+                "reason": res.get("reason", "Connection failed"),
+                "checked_at": res.get("checked_at", ""),
+            })
+        await self.send({"type": "test_result", **res})
+        return res
 
     def _self_snapshot(self) -> Dict[str, Any]:
         connected: List[str] = []
@@ -520,12 +593,22 @@ class VayuServer:
         except asyncio.CancelledError:
             return
 
-    async def _reconnect_live(self, persona: Dict[str, Any], greet: bool, initial_text: str = "") -> None:
+    def _voice_for_persona(self, persona: Dict[str, Any]) -> str:
+        overrides = self.settings.get("persona_voices") or {}
+        pid = str(persona.get("id", "default"))
+        chosen = str(overrides.get(pid) or persona.get("voice") or "Aoede")
+        return chosen if chosen in GEMINI_PREBUILT_VOICES else str(persona.get("voice") or "Aoede")
+
+    async def _reconnect_live(self, persona: Dict[str, Any], greet: bool, initial_text: str = "", voice_override: str = "") -> None:
         old = self.live
         self.live = None
         if old:
             await old.close()
         if self.runtime_keys.get("gemini_key"):
+            verified_live = (
+                self.brain_states.get("gemini", {}).get("live_model")
+                or self.app_cfg.get("models", {}).get("gemini_live", "")
+            )
             new_live = GeminiLiveSession(
                 api_key=self.runtime_keys["gemini_key"],
                 persona=persona,
@@ -533,6 +616,8 @@ class VayuServer:
                 on_event=self.send,
                 on_tool_call=self.handle_live_tool,
                 prompt_context_fn=self._prompt_context,
+                live_model_override=verified_live,
+                voice_override=voice_override or self._voice_for_persona(persona),
             )
             self.live = new_live
             await new_live.start(greet=greet and not initial_text)
@@ -596,9 +681,79 @@ class VayuServer:
         except Exception as exc:
             await self.send({"type": "offline", "message": f"Voice start failed: {exc}"})
 
-    async def handle_text_command(self, text: str) -> None:
+    async def _emit_recent_action(self, action: str, status: str, detail: str) -> None:
+        log_agent_action(action, status, detail)
+        await self.send({
+            "type": "recent_action",
+            "entry": {
+                "time": time.strftime("%H:%M:%S"),
+                "persona": self.active_persona.get("name", "Vayu"),
+                "action": action,
+                "status": status,
+                "detail": detail,
+            },
+        })
+
+    async def handle_text_command(self, text: str, audio_b64: str = "") -> None:
         self._touch_activity()
         low = text.lower().strip()
+        if "notepad kholo" in low or "open notepad" in low or "notepad open" in low:
+            # Verify owner voice if profile is enrolled and audio was captured
+            if (self.owner_embedding or self.owner_embedding_2) and audio_b64:
+                ok, sim, err_reason = await asyncio.to_thread(self._is_voice_authorized, audio_b64)
+                if not ok:
+                    await self._handle_voice_rejection(sim, err_reason)
+                    await self._emit_recent_action("open_notepad", "blocked", f"Voice check failed (sim={sim:.2f})")
+                    return
+            if not (self.elevated_pipe and self.elevated_token):
+                honest_line = str(
+                    self.active_persona.get(
+                        "helper_off_line",
+                        "Full-access helper abhi chal nahi raha hai. Settings se Grant karo pehle.",
+                    )
+                )
+                await self._emit_recent_action("open_notepad", "blocked", "Full-access helper is not running")
+                await self.send({"type": "subtitle", "role": "agent", "text": honest_line})
+                if self.live and self.live.is_warm():
+                    await self.live.speak_line(honest_line, rephrase=True)
+                return
+            res = await self.run_elevated_action("open_app", {"app": "notepad"})
+            if res.get("ok"):
+                confirm_line = str(self.active_persona.get("confirm_notepad", "Notepad khol diya hai."))
+                await self._emit_recent_action("open_notepad", "done", f"Opened notepad.exe (pid={res.get('pid', '?')})")
+                await self.send({"type": "subtitle", "role": "agent", "text": confirm_line})
+                if self.live and self.live.is_warm():
+                    await self.live.speak_line(confirm_line, rephrase=True)
+            else:
+                err_txt = f"Notepad open nahi ho paya: {res.get('error', 'unknown')}"
+                await self._emit_recent_action("open_notepad", "failed", err_txt)
+                await self.send({"type": "subtitle", "role": "agent", "text": err_txt})
+            return
+
+        risky_verbs = ("delete", "hata do", "mitao", "send email", "mail bhejo", "private file", "read private", "password")
+        if any(v in low for v in risky_verbs):
+            ask_line = f"Kholun? Haan ya na — '{text[:60]}'"
+            await self.send({"type": "subtitle", "role": "agent", "text": ask_line})
+            if self.live and self.live.is_warm():
+                await self.live.speak_line("Ye thoda risky kaam hai. Kholun? Haan ya na?", rephrase=False)
+            approved = await self.request_confirmation("risky_action", {"command": text}, ask_line)
+            if not approved:
+                await self._emit_recent_action("risky_action", "blocked", f"User declined: {text[:60]}")
+                await self.send({"type": "subtitle", "role": "agent", "text": "Theek hai, ruk gayi. Kuch nahi kiya."})
+                return
+
+        if "brain claude karo" in low or "use claude" in low:
+            self.settings["brain"] = "claude"
+            save_settings(self.settings)
+            await self.send({"type": "settings_updated", "settings": self.public_state(), "message": "Reasoning brain → Claude."})
+            await self.send({"type": "subtitle", "role": "agent", "text": "Theek hai, ab reasoning ke liye Claude use karungi."})
+            return
+        if "brain gemini karo" in low or "use gemini" in low:
+            self.settings["brain"] = "gemini"
+            save_settings(self.settings)
+            await self.send({"type": "settings_updated", "settings": self.public_state(), "message": "Reasoning brain → Gemini."})
+            await self.send({"type": "subtitle", "role": "agent", "text": "Theek hai, ab reasoning ke liye Gemini use karungi."})
+            return
         if "access band karo" in low or "revoke access" in low or "full access off" in low:
             await self.revoke_full_access()
             return
@@ -900,17 +1055,41 @@ class VayuServer:
                         self.pin_hash = str(msg.get("pin_hash") or "")
                     if "habits_key" in msg and msg.get("habits_key"):
                         self.habit_store.set_master_key(str(msg.get("habits_key") or ""))
-                    # Always-online brain: keep realtime Gemini Live session warm when key is present (zero audio sent while idle).
-                    if self.runtime_keys.get("gemini_key") and not (self.live and self.live.is_warm()):
-                        asyncio.create_task(self._reconnect_live(self.active_persona, greet=False))
+                    # Auto-test stored keys on app start / sync and emit real brain_status events.
+                    if self.runtime_keys.get("gemini_key"):
+                        asyncio.create_task(self._connect_and_broadcast("gemini", self.runtime_keys["gemini_key"]))
+                    if self.runtime_keys.get("claude_key"):
+                        asyncio.create_task(self._connect_and_broadcast("claude", self.runtime_keys["claude_key"]))
+                    if self.claude_cli_found:
+                        asyncio.create_task(self._connect_and_broadcast("claude_code", ""))
                     await self.send({"type": "settings_updated", "settings": self.public_state(), "message": "Encrypted state synced in memory."})
-                elif mtype == "test_connection":
+                elif mtype == "test_connection" or mtype == "connect_brain":
                     provider = str(msg.get("provider", "gemini"))
-                    key_override = str(msg.get("api_key") or "")
-                    if not key_override:
+                    key_override = str(msg.get("api_key") or "").strip()
+                    if key_override:
+                        if provider == "gemini":
+                            self.runtime_keys["gemini_key"] = key_override
+                        elif provider == "claude":
+                            self.runtime_keys["claude_key"] = key_override
+                    else:
                         key_override = self.runtime_keys.get("claude_key" if provider == "claude" else "gemini_key", "")
-                    res = await asyncio.to_thread(test_provider_connection, provider, key_override)
-                    await self.send({"type": "test_result", **res})
+                    await self._connect_and_broadcast(provider, key_override)
+                elif mtype == "save_models":
+                    updates = {}
+                    for k in ("gemini_text", "gemini_live", "claude_text"):
+                        if msg.get(k):
+                            updates[k] = str(msg[k]).strip()
+                    if updates:
+                        self.app_cfg = save_model_config(updates)
+                        await self.send({"type": "settings_updated", "settings": self.public_state(), "message": "Models updated."})
+                elif mtype == "get_diagnostics":
+                    await self.send({
+                        "type": "diagnostics_data",
+                        "logs": read_recent_logs(100),
+                        "brain_states": self.brain_states,
+                        "voice_backend": get_embedding_backend_name(),
+                        "models": self.app_cfg.get("models", {}),
+                    })
                 elif mtype == "bind_full_access":
                     self.elevated_pipe = str(msg.get("pipeName") or "")
                     self.elevated_token = str(msg.get("pipeToken") or "")
@@ -921,22 +1100,33 @@ class VayuServer:
                 elif mtype == "enroll_voice":
                     samples = msg.get("samples") or []
                     slot = int(msg.get("slot") or 1)
-                    emb, used = await asyncio.to_thread(build_owner_embedding, samples)
+                    emb, used, reasons = await asyncio.to_thread(build_owner_embedding, samples)
                     if not emb:
-                        await self.send({"type": "enroll_result", "ok": False, "slot": slot, "message": "Not enough clear speech detected. Try again closer to the mic."})
+                        err_txt = " | ".join(reasons[:3]) if reasons else "Not enough clear speech detected."
+                        log_event("voice_auth", f"Enroll failed slot={slot}: {err_txt}", level="WARN")
+                        await self.send({"type": "enroll_result", "ok": False, "slot": slot, "message": err_txt})
                     else:
                         if slot == 2:
                             self.owner_embedding_2 = emb
                         else:
                             self.owner_embedding = emb
+                        log_event("voice_auth", f"Owner profile {slot} enrolled from {used} samples ({get_embedding_backend_name()})")
                         await self.send({"type": "enroll_result", "ok": True, "slot": slot, "used": used, "embedding_json": json.dumps(emb), "message": f"Owner profile {slot} enrolled from {used} samples."})
                 elif mtype == "verify_voice":
-                    ok, sim = await asyncio.to_thread(self._is_voice_authorized, str(msg.get("audio") or ""))
+                    ok, sim, err_reason = await asyncio.to_thread(self._is_voice_authorized, str(msg.get("audio") or ""))
                     if ok:
+                        log_event("voice_auth", f"Owner voice verified (sim={sim})")
                         await self.send({"type": "voice_verified", "ok": True, "similarity": sim})
                     else:
-                        await self._handle_voice_rejection(sim)
-                        await self.send({"type": "voice_verified", "ok": False, "similarity": sim})
+                        await self._handle_voice_rejection(sim, err_reason)
+                        await self.send({"type": "voice_verified", "ok": False, "similarity": sim, "error": err_reason})
+                elif mtype == "test_voice":
+                    ok, sim, err_reason = await asyncio.to_thread(self._is_voice_authorized, str(msg.get("audio") or ""))
+                    if sim <= 0.0 or err_reason:
+                        msg_txt = f"{err_reason or 'Voice model load nahi hua'} — PIN fallback recommended."
+                    else:
+                        msg_txt = f"Voice score: {sim:.2f} ({'MATCH ✓' if ok else 'BELOW THRESHOLD'})"
+                    await self.send({"type": "voice_test_result", "ok": ok, "similarity": sim, "message": msg_txt, "error": err_reason})
                 elif mtype == "set_pin":
                     pin = str(msg.get("pin") or "").strip()
                     if len(pin) < 4 or len(pin) > 8 or not pin.isdigit():
@@ -971,7 +1161,41 @@ class VayuServer:
                             fut.set_result(False)
                     await self.send({"type": "interrupted"})
                 elif mtype == "text_command":
-                    await self.handle_text_command(str(msg.get("text", "")).strip())
+                    await self.handle_text_command(str(msg.get("text", "")).strip(), str(msg.get("audio") or ""))
+                elif mtype == "set_persona_voice":
+                    pid = str(msg.get("persona_id") or self.active_persona.get("id", "default")).strip().lower()
+                    voice_name = str(msg.get("voice") or "").strip()
+                    if voice_name in GEMINI_PREBUILT_VOICES:
+                        pv = dict(self.settings.get("persona_voices") or {})
+                        pv[pid] = voice_name
+                        self.settings["persona_voices"] = pv
+                        save_settings(self.settings)
+                        await self.send({"type": "settings_updated", "settings": self.public_state(), "message": f"{pid} voice → {voice_name}"})
+                        if self.active_persona.get("id") == pid and self.runtime_keys.get("gemini_key"):
+                            asyncio.create_task(self._reconnect_live(self.active_persona, greet=False, voice_override=voice_name))
+                elif mtype == "preview_voice":
+                    pid = str(msg.get("persona_id") or self.active_persona.get("id", "default"))
+                    persona = find_persona(self.personas, pid) or self.active_persona
+                    voice_name = str(msg.get("voice") or self._voice_for_persona(persona))
+                    sample = str(msg.get("text") or persona.get("sample_line") or persona.get("greeting") or "Namaste.")
+                    if self.runtime_keys.get("gemini_key") and self.live and self.live.is_warm():
+                        if voice_name != self.live.voice_override or persona.get("id") != self.live.persona.get("id"):
+                            await self._reconnect_live(persona, greet=False, voice_override=voice_name, initial_text=f"(Speak this preview line naturally in Hinglish: {sample})")
+                        else:
+                            await self.live.speak_line(sample, rephrase=False)
+                        await self.send({"type": "voice_preview_started", "persona_id": pid, "voice": voice_name, "text": sample, "via": "gemini_live"})
+                    else:
+                        await self.send({"type": "voice_preview_fallback", "persona_id": pid, "voice": voice_name, "text": sample, "reason": "Gemini Live not connected — using browser speech preview"})
+                elif mtype == "speak_narration":
+                    line = str(msg.get("text") or "").strip()
+                    if line:
+                        pid = str(msg.get("persona_id") or "default")
+                        persona = find_persona(self.personas, pid) or self.active_persona
+                        if self.live and self.live.is_warm():
+                            await self.live.speak_line(line, rephrase=bool(msg.get("rephrase", True)))
+                            await self.send({"type": "subtitle", "role": "agent", "text": line, "persona_id": persona.get("id"), "via": "gemini_live"})
+                        else:
+                            await self.send({"type": "subtitle", "role": "agent", "text": line, "persona_id": persona.get("id"), "via": "local_subtitle"})
                 elif mtype == "switch_persona":
                     await self.switch_persona(str(msg.get("name", "")), reconnect_greet=bool(msg.get("greet", True)))
                 elif mtype == "wake_persona":
@@ -1109,7 +1333,7 @@ class VayuServer:
                     if "onboarding_done" in msg:
                         self.settings["onboarding_done"] = bool(msg["onboarding_done"])
                     if "onboarding_step" in msg:
-                        self.settings["onboarding_step"] = max(1, min(13, int(msg["onboarding_step"])))
+                        self.settings["onboarding_step"] = max(1, min(14, int(msg["onboarding_step"])))
                     if msg.get("language") in ("hinglish", "en"):
                         self.settings["language"] = msg["language"]
                     if "confirm_irreversible" in msg:

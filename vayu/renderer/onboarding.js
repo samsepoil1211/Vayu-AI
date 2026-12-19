@@ -1,392 +1,310 @@
-/* Vayu 12-Step First-Run Onboarding (Electron Renderer).
- * Persists current step in backend settings so onboarding resumes cleanly after restart.
- */
-(function () {
-  const TOTAL_STEPS = 13;
-  const el = (id) => document.getElementById(id);
+window.vayuOnboarding = (function () {
+  const TOTAL = 14;
+  const CALIB = [
+    { id: "haath", hi: "Haath", en: "Hands" },
+    { id: "aankhen", hi: "Aankhen", en: "Eyes" },
+    { id: "awaaz", hi: "Awaaz", en: "Voice" },
+    { id: "kaan", hi: "Kaan", en: "Ears" },
+    { id: "roshni", hi: "Roshni", en: "Light" },
+  ];
 
-  const state = {
-    step: 1,
-    active: false,
-    send: null,
-    getCtx: null,
-    wakeHits: 0,
-    ownerName: "",
-    toolTarget: 0,
-    toolShown: 0,
-    scanData: null,
-    onDone: null,
+  let root, send, getCtx, onDone, step = 1, lang = "hinglish", ownerName = "";
+  let calibDone = {};
+  const NARRATION = {
+    1: "नमस्ते, मैं Vayu हूँ। आज पहली बार जाग रही हूँ।",
+    2: "तुम्हारा PC देख लिया। अब ये सारे काम मेरे हाथ में हैं।",
+    3: "अब मैं खुद को इस PC के साथ calibrate करती हूँ।",
+    4: "ये रहे तुम्हारे apps। इनमें से कोई भी बोलो, मैं खोल दूँगी।",
+    5: "पहले Downloads देख रही हूँ... काफ़ी कचरा जमा है। मैं ठीक कर दूँगी, बस तुम हाँ बोलो।",
+    6: "Desktop साफ़-सुथरा है। अच्छा लगा।",
+    7: "अब मेरी आवाज़, थोड़ी धीरे... और थोड़ी तेज़।",
+    8: "अब सबसे ज़रूरी चीज़, तुम्हारी आवाज़।",
+    9: "कमरा शांत है। बढ़िया।",
+    10: "सुन लिया। अब तुम कहीं से भी बुलाओ, मैं आ जाऊँगी।",
+    11: "मैं तुम्हें क्या बुलाऊँ?",
+    12: "अब तुम चुनो। मैं कैसी लगूँ?",
+    13: "अब मुझे अपनी दुनिया से जोड़ो।",
   };
+  function narrate(text, personaId) {
+    if (send && text) send({ type: "speak_narration", text, persona_id: personaId || "default", rephrase: true });
+  }
 
-  function subtitle(hi, en) {
-    const lang = state.getCtx?.()?.settings?.language || "hinglish";
-    return lang === "en" ? en : hi;
+  function setLang(l) {
+    lang = l === "en" ? "en" : "hinglish";
+    send({ type: "save_settings", language: lang });
+    render();
+  }
+
+  function next() {
+    if (step >= TOTAL) {
+      send({ type: "save_settings", onboarding_done: true, onboarding_step: TOTAL });
+      root.classList.add("hidden");
+      window.vayuGalaxy.setLayout("space");
+      if (onDone) onDone();
+      return;
+    }
+    step += 1;
+    send({ type: "save_settings", onboarding_step: step });
+    render();
+  }
+
+  function formatStatusChip(st) {
+    if (!st || st.state === "idle") return { cls: "status-chip", text: "Not connected" };
+    if (st.state === "connecting") return { cls: "status-chip connecting", text: "Connecting…" };
+    if (st.state === "connected") return { cls: "status-chip connected", text: `Connected · ${st.model || "ok"} · ${st.latency_ms || 0} ms` };
+    return { cls: "status-chip failed", text: `Failed · ${st.reason || "Error"}` };
   }
 
   function renderDots() {
-    const dots = el("obDots");
-    if (!dots) return;
-    dots.innerHTML = "";
-    for (let i = 1; i <= TOTAL_STEPS; i++) {
-      const d = document.createElement("span");
-      d.className = `ob-dot ${i === state.step ? "active" : i < state.step ? "done" : ""}`;
-      dots.appendChild(d);
+    const dots = document.createElement("div");
+    dots.className = "ob-dots";
+    for (let i = 1; i <= TOTAL; i++) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "ob-dot" + (i === step ? " active" : i < step ? " past" : "");
+      b.onclick = () => { step = i; send({ type: "save_settings", onboarding_step: step }); render(); };
+      dots.appendChild(b);
     }
+    return dots;
   }
 
-  function persistStep(s) {
-    state.step = Math.max(1, Math.min(TOTAL_STEPS, s));
-    state.send?.({ type: "save_settings", onboarding_step: state.step });
-  }
+  function buildBrainCard(provider, title, isCli) {
+    const ctx = getCtx();
+    const st = (ctx.brainStates && ctx.brainStates[provider]) || { state: "idle" };
+    const chipInfo = formatStatusChip(st);
+    const card = document.createElement("div");
+    card.className = "office-glass";
+    card.style.cssText = "padding:14px;display:flex;flex-direction:column;gap:8px;";
 
-  function setFrameGlow(on) {
-    const color = state.getCtx?.()?.activePersona?.theme?.accent || "#60a5fa";
-    window.vayu?.setGlowFrame?.(Boolean(on), color);
-  }
+    const head = document.createElement("div");
+    head.className = "row-between";
+    const hTitle = document.createElement("strong"); hTitle.textContent = title;
+    const chip = document.createElement("span"); chip.className = chipInfo.cls; chip.textContent = chipInfo.text;
+    chip.id = `ob-chip-${provider}`;
+    head.append(hTitle, chip);
+    card.appendChild(head);
 
-  function renderStep() {
-    const root = el("obStageBody");
-    const sub = el("obSubLine");
-    if (!root || !sub) return;
-    renderDots();
-    root.innerHTML = "";
-    setFrameGlow(state.step === 2);
-
-    const ctx = state.getCtx?.() || {};
-    const personas = ctx.personas || [];
-    const scan = ctx.scan || state.scanData;
-    const settings = ctx.settings || {};
-
-    const addBtns = (labels) => {
-      const row = document.createElement("div");
-      row.className = "onboard-foot";
-      labels.forEach(({ text, cls, onClick }) => {
-        const b = document.createElement("button");
-        b.className = cls || "dock-btn mic-btn";
-        b.type = "button";
-        b.textContent = text;
-        b.onclick = onClick;
-        row.appendChild(b);
-      });
-      root.appendChild(row);
-    };
-
-    const next = () => {
-      if (state.step >= TOTAL_STEPS) {
-        finish();
-        return;
-      }
-      persistStep(state.step + 1);
-      renderStep();
-    };
-
-    if (state.step === 1) {
-      sub.textContent = subtitle("Windows check chal raha hai…", "Checking Windows version…");
-      const plat = navigator.userAgent;
-      const h = document.createElement("h2");
-      h.textContent = "Step 1 · OS Check";
-      const p = document.createElement("p");
-      p.className = "brain-desc";
-      p.textContent = `Environment: ${plat.includes("Windows") ? "Windows 10+ verified by Electron shell." : "Non-Windows desktop runtime."} Older than Windows 10 is politely blocked on launch.`;
-      root.append(h, p);
-      addBtns([{ text: "Aage chalo", onClick: next }]);
-    } else if (state.step === 2) {
-      sub.textContent = subtitle("Main tumhare PC ko dekh raha hoon…", "Scanning your real hardware & folders…");
-      const h = document.createElement("h2");
-      h.textContent = "Step 2 · Live PC Scan";
-      const pre = document.createElement("pre");
-      pre.className = "ob-pre";
-      if (scan) {
-        pre.textContent =
-          `CPU: ${scan.cpu}\nCores: ${scan.physical_cores} physical / ${scan.logical_cores} logical\n` +
-          `RAM: ${scan.ram_used_gb} / ${scan.ram_total_gb} GB\nGPU: ${(scan.gpus || []).join(", ") || "N/A"}\n` +
-          `Disks: ${(scan.disks || []).map((d) => `${d.mount} ${d.total_gb}GB`).join(", ")}\n` +
-          `Apps (registry): ${(scan.installed_apps || []).length} · Desktop: ${(scan.desktop_items || []).length} · Downloads: ${(scan.downloads_items || []).length}`;
-      } else {
-        pre.textContent = "Scanning hardware, registry apps, Downloads & Desktop…";
-        state.send?.({ type: "scan" });
-      }
-      const openApps = document.createElement("button");
-      openApps.className = "small-btn";
-      openApps.textContent = "Open Windows Settings > Installed apps";
-      openApps.onclick = () => window.vayu?.openInstalledApps?.();
-      root.append(h, pre, openApps);
-      addBtns([{ text: "Next", onClick: next }]);
-    } else if (state.step === 3) {
-      sub.textContent = subtitle("Sirf wahi tools gin raha hoon jo is PC par pass hue.", "Counting only tools passing health checks on this PC.");
-      const stats = settings.tool_stats || { active_count: 0, configured_count: 0 };
-      state.toolTarget = stats.active_count || 0;
-      const h = document.createElement("h2");
-      h.textContent = "Step 3 · Active Tools Ready";
-      const big = document.createElement("div");
-      big.className = "ob-big-num";
-      big.textContent = `${state.toolShown} / ${stats.configured_count || state.toolTarget}`;
-      root.append(h, big);
-      const timer = setInterval(() => {
-        if (state.step !== 3 || state.toolShown >= state.toolTarget) {
-          clearInterval(timer);
-          return;
+    let inp = null;
+    if (!isCli) {
+      const row = document.createElement("div"); row.className = "key-row";
+      inp = document.createElement("input"); inp.type = "password"; inp.className = "field-input";
+      inp.placeholder = `Paste ${title} API key`;
+      inp.onpaste = () => setTimeout(() => {
+        const val = inp.value.trim();
+        if (val) {
+          window.vayu.setSecret(provider === "gemini" ? "gemini_key" : "claude_key", val);
+          send({ type: "connect_brain", provider, api_key: val });
         }
-        state.toolShown += 1;
-        big.textContent = `${state.toolShown} / ${stats.configured_count || state.toolTarget}`;
-      }, 28);
-      addBtns([{ text: "Next", onClick: next }]);
-    } else if (state.step === 4) {
-      const apps = (scan?.installed_apps || []).slice(0, 12);
-      sub.textContent = subtitle("Kisi app ka naam bolo ya tap karo, khol dunga.", "Say or tap an app name to launch it.");
-      const h = document.createElement("h2");
-      h.textContent = `Step 4 · App Wheel (${(scan?.installed_apps || []).length} apps detected)`;
-      const wheel = document.createElement("div");
-      wheel.className = "ob-wheel";
-      apps.forEach((a) => {
-        const chip = document.createElement("button");
-        chip.className = "small-btn";
-        chip.textContent = a.name;
-        chip.onclick = () => state.send?.({ type: "text_command", text: `open ${a.name}` });
-        wheel.appendChild(chip);
-      });
-      if (!apps.length) {
-        const none = document.createElement("p");
-        none.className = "brain-desc";
-        none.textContent = "Waiting for registry app scan…";
-        wheel.appendChild(none);
+      }, 60);
+      const eye = document.createElement("button"); eye.type = "button"; eye.className = "icon-btn"; eye.textContent = "👁";
+      eye.onclick = () => { inp.type = inp.type === "password" ? "text" : "password"; };
+      row.append(inp, eye);
+      card.appendChild(row);
+    } else {
+      const p = document.createElement("div"); p.style.cssText = "font-size:11.5px;color:#8da9d4;";
+      p.textContent = "Uses local claude CLI login via `claude -p \"ok\"`.";
+      card.appendChild(p);
+    }
+
+    const foot = document.createElement("div"); foot.className = "row-between";
+    const btn = document.createElement("button"); btn.type = "button"; btn.className = "gold-btn";
+    btn.textContent = st.state === "failed" ? "Retry" : "Connect";
+    btn.onclick = async () => {
+      const val = inp ? inp.value.trim() : "";
+      if (!isCli && val) {
+        await window.vayu.setSecret(provider === "gemini" ? "gemini_key" : "claude_key", val);
       }
-      root.append(h, wheel);
-      addBtns([{ text: "Next", onClick: next }]);
-    } else if (state.step === 5) {
-      sub.textContent = subtitle("Haath, Aankhen, Awaaz, Kaan aur Roshni check karo.", "Run real tests for apps, files, audio, mic, and brightness.");
-      const h = document.createElement("h2");
-      h.textContent = "Step 5 · Live Calibration";
-      const grid = document.createElement("div");
-      grid.className = "ob-mini-grid";
-      [["haath", "Haath (apps)"], ["aankhen", "Aankhen (files)"], ["awaaz", "Awaaz (volume HUD)"], ["kaan", "Kaan (mic dB)"], ["roshni", "Roshni (brightness HUD)"]].forEach(([k, lbl]) => {
-        const b = document.createElement("button");
-        b.className = "small-btn";
-        b.textContent = `Test ${lbl}`;
-        b.onclick = () => {
-          if (k === "kaan") window.vayuAudio.probeMicLevel(1500).then((r) => (sub.textContent = `Mic OK: ${r.db} dB`));
-          else state.send?.({ type: "calibrate", test: k });
-        };
-        grid.appendChild(b);
+      send({ type: "connect_brain", provider, api_key: val });
+    };
+    const meta = document.createElement("span");
+    meta.id = `ob-meta-${provider}`;
+    meta.style.cssText = "font-size:10.5px;color:#7fa3d4;";
+    meta.textContent = st.checked_at ? `Last checked ${st.checked_at}` : "";
+    foot.append(btn, meta);
+    card.appendChild(foot);
+    return card;
+  }
+
+  function render() {
+    const ctx = getCtx();
+    const personas = ctx.personas || [];
+    const active = ctx.activePersona || personas[0] || { id: "default", name: "VAYU", theme: { accent: "#2f7bff", secondary: "#4db2ff" } };
+    const accent = active.theme?.accent || "#2f7bff";
+    document.documentElement.style.setProperty("--accent", accent);
+    window.vayuGalaxy.setTheme(accent, active.theme?.secondary || "#4db2ff");
+
+    root.innerHTML = "";
+    const top = document.createElement("div"); top.className = "ob-top";
+    const isCalib = step >= 5 && step <= 8;
+
+    if (!isCalib) {
+      const pill = document.createElement("div"); pill.className = "pill-toggle";
+      const bHi = document.createElement("button"); bHi.textContent = "Hinglish"; if (lang === "hinglish") bHi.className = "active"; bHi.onclick = () => setLang("hinglish");
+      const bEn = document.createElement("button"); bEn.textContent = "English"; if (lang === "en") bEn.className = "active"; bEn.onclick = () => setLang("en");
+      pill.append(bHi, bEn);
+      const skip = document.createElement("button"); skip.className = "win-btn"; skip.textContent = "×";
+      skip.onclick = () => { send({ type: "save_settings", onboarding_done: true }); root.classList.add("hidden"); window.vayuGalaxy.setLayout("space"); if (onDone) onDone(); };
+      top.append(pill, skip);
+    } else {
+      const sp = document.createElement("div"); sp.style.width = "120px";
+      const rok = document.createElement("button"); rok.className = "rok-pill"; rok.innerHTML = '<span class="rok-dot"></span>Rok do';
+      rok.onclick = () => { send({ type: "stop" }); step = 9; render(); };
+      const panel = document.createElement("div"); panel.className = "office-glass calib-panel";
+      panel.innerHTML = `<div class="row-between"><strong style="color:#ffc247;font-size:12px;">Calibration ${step - 4}/5</strong><span style="font-size:11px;color:#8da9d4;">${window.screen.width}×${window.screen.height}</span></div>`;
+      CALIB.forEach((c, idx) => {
+        const row = document.createElement("div");
+        row.className = "calib-row" + (calibDone[c.id] ? " done" : idx === step - 5 ? " active" : "");
+        row.innerHTML = `<span>${lang === "hinglish" ? c.hi : c.en}</span><span>${calibDone[c.id] ? "✓" : "○"}</span>`;
+        panel.appendChild(row);
       });
-      root.append(h, grid);
-      addBtns([{ text: "Next", onClick: next }]);
-    } else if (state.step === 6) {
-      sub.textContent = subtitle("Kamra shaant ho toh wake word 3 baar bolo.", "Check room noise and say the wake word 3 times.");
-      const h = document.createElement("h2");
-      h.textContent = "Step 6 · Voice Enrollment";
-      const msg = document.createElement("div");
-      msg.className = "test-out";
-      msg.textContent = `Wake samples: ${state.wakeHits}/3`;
-      const btn = document.createElement("button");
-      btn.className = "dock-btn mic-btn";
-      btn.textContent = "Check room noise & enroll 3 samples";
-      btn.onclick = async () => {
-        const probe = await window.vayuAudio.probeMicLevel(1000);
-        sub.textContent = probe.db < -28 ? "Kamra shaant hai. Badhiya." : `Background noise: ${probe.db} dB — thoda paas se bolo.`;
+      top.append(sp, rok, panel);
+    }
+
+    const stage = document.createElement("div"); stage.className = "ob-stage";
+    window.vayuGalaxy.setScanCallouts([]);
+
+    if (step === 1) {
+      window.vayuGalaxy.setLayout("spiral");
+      stage.innerHTML = `<div class="subtitle-glow">${lang === "hinglish" ? NARRATION[1] : 'Hello, I am <span class="sub-word accent">Vayu</span>. Waking up for the first time.'}</div>`;
+      narrate(NARRATION[1], "default");
+      const btn = document.createElement("button"); btn.className = "cta-btn"; btn.textContent = lang === "hinglish" ? "Chalo shuru karein" : "Begin"; btn.onclick = next;
+      stage.appendChild(btn);
+    } else if (step === 2) {
+      window.vayuGalaxy.setLayout("spiral");
+      const card = document.createElement("div"); card.className = "office-glass"; card.style.cssText = "padding:18px;width:min(540px,92vw);text-align:center;";
+      card.innerHTML = `<strong>Give full system access? I will only act when you tell me.</strong><p style="font-size:12px;color:#9cb8df;margin-top:6px;">Starts an idle elevated helper via Windows UAC once. You can revoke anytime.</p>`;
+      const row = document.createElement("div"); row.style.cssText = "display:flex;gap:10px;";
+      const gBtn = document.createElement("button"); gBtn.className = "gold-btn"; gBtn.textContent = "Grant Full Access";
+      gBtn.onclick = async () => { const res = await window.vayu.grantFullAccess(); if (res.ok) send({ type: "bind_full_access", pipeName: res.pipeName, pipeToken: res.pipeToken }); next(); };
+      const lBtn = document.createElement("button"); lBtn.className = "ghost-btn"; lBtn.textContent = "Not now"; lBtn.onclick = next;
+      row.append(gBtn, lBtn); stage.append(card, row);
+    } else if (step === 3) {
+      window.vayuGalaxy.setLayout("scan");
+      const s = ctx.scan || {};
+      window.vayuGalaxy.setScanCallouts([
+        { value: s.ram_total_gb ? `${s.ram_total_gb} GB` : "Scanning", unit: "RAM", angle: -2.4, radiusFactor: 0.72 },
+        { value: s.physical_cores ? `${s.physical_cores}` : "—", unit: "CPU CORES", angle: -0.7, radiusFactor: 0.72 },
+        { value: `${window.screen.width}×${window.screen.height}`, unit: "SCREEN", angle: 2.35, radiusFactor: 0.72 },
+        { value: String((s.installed_apps || []).length), unit: "APPS", angle: 1.5, radiusFactor: 0.68 },
+      ]);
+      stage.innerHTML = `<div class="subtitle-glow">${NARRATION[2]}</div>`;
+      narrate(NARRATION[2], "default");
+      const btn = document.createElement("button"); btn.className = "cta-btn"; btn.textContent = "Aage chalo"; btn.onclick = next;
+      stage.appendChild(btn);
+    } else if (step === 4) {
+      window.vayuGalaxy.setLayout("calibration");
+      stage.innerHTML = `<div class="subtitle-glow">${NARRATION[3]}</div>`;
+      narrate(NARRATION[3], "default");
+      const btn = document.createElement("button"); btn.className = "cta-btn"; btn.textContent = "Calibration shuru"; btn.onclick = next;
+      stage.appendChild(btn);
+    } else if (isCalib) {
+      window.vayuGalaxy.setLayout("calibration");
+      const cur = CALIB[step - 5];
+      calibDone[cur.id] = true;
+      const line = NARRATION[step - 1] || `${cur.hi} check — real Windows desktop probe.`;
+      stage.innerHTML = `<div class="subtitle-glow subtitle-pill">${line}</div>`;
+      narrate(line, "default");
+      const btn = document.createElement("button"); btn.className = "cta-btn"; btn.textContent = "Agla test";
+      btn.onclick = () => { send({ type: "calibrate", test: cur.id }); next(); };
+      stage.appendChild(btn);
+    } else if (step === 9) {
+      window.vayuGalaxy.setLayout("orbital");
+      stage.innerHTML = `<div class="subtitle-glow">${NARRATION[8]}</div>`;
+      narrate(NARRATION[8], "default");
+      const out = document.createElement("div"); out.style.cssText = "font-size:12px;color:#ffc247;";
+      const row = document.createElement("div"); row.style.cssText = "display:flex;gap:10px;";
+      const eBtn = document.createElement("button"); eBtn.className = "gold-btn"; eBtn.textContent = "Enroll Voice (3x)";
+      eBtn.onclick = async () => {
         const samples = [];
         for (let i = 1; i <= 3; i++) {
-          msg.textContent = `Recording wake word ${i}/3…`;
-          samples.push(await window.vayuAudio.recordSample(2000));
-          state.wakeHits = i;
-          msg.textContent = `Wake samples: ${i}/3`;
+          out.textContent = `Recording sample ${i}/3 — bolo "Hey VAYU"…`;
+          samples.push(await window.vayuAudio.recordSample(2300));
         }
-        state.send?.({ type: "enroll_voice", slot: 1, samples });
+        out.textContent = "Verifying real speech energy & building embedding…";
+        narrate(NARRATION[10], "default");
+        send({ type: "enroll_voice", slot: 1, samples });
       };
-      root.append(h, msg, btn);
-      addBtns([{ text: "Skip", cls: "ghost-btn", onClick: next }, { text: "Next", onClick: next }]);
-    } else if (state.step === 7) {
-      sub.textContent = subtitle("Main tumhe kya bulaun? (Voice se batao)", "What should I call you? (Speak aloud)");
-      const h = document.createElement("h2");
-      h.textContent = "Step 7 · Name Capture (Voice Only)";
-      const nameDisplay = document.createElement("div");
-      nameDisplay.className = "ob-big-num";
-      nameDisplay.style.color = "#fbbf24";
-      nameDisplay.textContent = settings.owner_name || state.ownerName || "—";
-      const speakBtn = document.createElement("button");
-      speakBtn.className = "dock-btn mic-btn";
-      speakBtn.textContent = "Capture Name by Voice";
-      speakBtn.onclick = () => {
-        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-        if (!SR) {
-          sub.textContent = "Speech recognition unavailable here — continue and set later by voice.";
-          return;
-        }
-        const rec = new SR();
-        rec.lang = "en-IN";
-        rec.onresult = (evt) => {
-          const heard = evt.results?.[0]?.[0]?.transcript?.trim() || "";
-          if (heard) {
-            state.ownerName = heard;
-            nameDisplay.textContent = heard;
-            state.send?.({ type: "save_settings", owner_name: heard });
-          }
-        };
-        rec.start();
-      };
-      root.append(h, nameDisplay, speakBtn);
-      addBtns([{ text: "Skip", cls: "ghost-btn", onClick: next }, { text: "Next", onClick: next }]);
-    } else if (state.step === 8) {
-      sub.textContent = subtitle("Apna favourite persona chuno — galaxy rang badlega.", "Pick your persona orb — the galaxy recolours live.");
-      const h = document.createElement("h2");
-      h.textContent = "Step 8 · Persona Picker (5 Orbs)";
-      const orbs = document.createElement("div");
-      orbs.className = "ob-orbs";
+      const sBtn = document.createElement("button"); sBtn.className = "ghost-btn"; sBtn.textContent = "Aage chalo"; sBtn.onclick = next;
+      row.append(eBtn, sBtn); stage.append(out, row);
+    } else if (step === 10) {
+      ownerName = ownerName || "Boss";
+      window.vayuGalaxy.setLayout("name");
+      window.vayuGalaxy.setName(ownerName);
+      stage.innerHTML = `<div class="subtitle-glow">${NARRATION[11]}</div>`;
+      narrate(NARRATION[11], "default");
+      const btn = document.createElement("button"); btn.className = "cta-btn"; btn.textContent = "Naam pakka";
+      btn.onclick = () => { narrate("अब ये नाम कभी नहीं भूलूँगी।", "default"); next(); };
+      stage.appendChild(btn);
+    } else if (step === 11) {
+      window.vayuGalaxy.setLayout("spiral");
+      stage.innerHTML = `<div class="subtitle-glow">${NARRATION[12]}</div>`;
+      narrate(NARRATION[12], "default");
+      const row = document.createElement("div"); row.className = "persona-row";
       personas.forEach((p) => {
         const btn = document.createElement("button");
-        btn.className = "ob-orb";
-        btn.style.borderColor = p.theme?.accent || "#60a5fa";
-        btn.style.boxShadow = `0 0 18px ${p.theme?.glow || "rgba(96,165,250,0.4)"}`;
-        btn.textContent = p.name;
-        btn.onclick = () => {
-          state.send?.({ type: "switch_persona", name: p.id, greet: true });
-          state.send?.({ type: "save_settings", default_persona: p.id });
-          sub.textContent = p.greeting;
-        };
-        orbs.appendChild(btn);
+        btn.className = "orb-choice" + (p.id === active.id ? " selected" : "");
+        const col = p.theme?.accent || "#2f7bff";
+        btn.innerHTML = `<div class="orb-sphere" style="background:radial-gradient(circle at 32% 30%,#fff,${p.theme?.secondary || col} 28%,${col} 62%,#04070f 100%);box-shadow:0 0 28px ${col}88;"></div><div class="orb-name" style="color:${col};">${p.name}</div><div class="orb-tag">${p.tagline || p.archetype || ""}</div>`;
+        btn.onmouseenter = () => { window.vayuGalaxy.setTheme(col, p.theme?.secondary || col); send({ type: "preview_voice", persona_id: p.id, text: (p.sample_lines && p.sample_lines[0]) || p.sample_line || p.greeting }); };
+        btn.onclick = () => { send({ type: "switch_persona", name: p.id, greet: false }); send({ type: "preview_voice", persona_id: p.id, text: (p.sample_lines && p.sample_lines[0]) || p.sample_line || p.greeting }); render(); };
+        row.appendChild(btn);
       });
-      root.append(h, orbs);
-      addBtns([{ text: "Next", onClick: next }]);
-    } else if (state.step === 9) {
-      sub.textContent = subtitle("Ek ya zyada brain connect karo — keys DPAPI se encrypted hongi.", "Connect one or more brains — keys encrypt via Windows DPAPI.");
-      const h = document.createElement("h2");
-      h.textContent = "Step 9 · Connect Your Brain";
-      const g = document.createElement("input");
-      g.type = "password";
-      g.placeholder = "Gemini API key";
-      const c = document.createElement("input");
-      c.type = "password";
-      c.placeholder = "Claude API key";
-      const row = document.createElement("div");
-      row.className = "card-actions";
-      const saveG = document.createElement("button");
-      saveG.className = "small-btn";
-      saveG.textContent = "Save & Test Gemini";
-      saveG.onclick = async () => {
-        if (g.value.trim()) await window.vayu.setSecret("gemini_key", g.value.trim());
-        state.send?.({ type: "test_connection", provider: "gemini", api_key: g.value.trim() });
-      };
-      const saveC = document.createElement("button");
-      saveC.className = "small-btn";
-      saveC.textContent = "Save & Test Claude";
-      saveC.onclick = async () => {
-        if (c.value.trim()) await window.vayu.setSecret("claude_key", c.value.trim());
-        state.send?.({ type: "test_connection", provider: "claude", api_key: c.value.trim() });
-      };
-      row.append(saveG, saveC);
-      root.append(h, g, c, row);
-      addBtns([{ text: "Skip (offline)", cls: "ghost-btn", onClick: next }, { text: "Next", onClick: next }]);
-    } else if (state.step === 10) {
-      sub.textContent = subtitle("Jo chaho; baaki baad me bhi.", "Connect whichever accounts you want; skip the rest for later.");
-      const h = document.createElement("h2");
-      h.textContent = "Step 10 · Connect Your Accounts";
-      const grid = document.createElement("div");
-      grid.className = "ob-mini-grid";
-      ["Gmail", "Calendar", "YouTube", "Contacts"].forEach((acc) => {
-        const card = document.createElement("div");
-        card.className = "brain-card";
-        card.innerHTML = `<strong>${acc}</strong><span class="brain-desc">Optional OAuth (add later in Settings)</span>`;
-        grid.appendChild(card);
+      const ok = document.createElement("button"); ok.className = "cta-btn"; ok.textContent = `${active.name} pakki`;
+      ok.onclick = () => { window.vayuGalaxy.setLayout("burst"); window.vayuGalaxy.burst(); setTimeout(next, 600); };
+      stage.append(row, ok);
+    } else if (step === 12) {
+      window.vayuGalaxy.setLayout("spiral");
+      stage.innerHTML = `<div class="subtitle-glow">${NARRATION[13]}</div>`;
+      narrate(NARRATION[13], "default");
+      const grid = document.createElement("div"); grid.className = "ob-cards-3";
+      grid.append(
+        buildBrainCard("gemini", "Gemini API", false),
+        buildBrainCard("claude", "Claude API", false),
+        buildBrainCard("claude_code", "Claude Code", true),
+      );
+      const ok = document.createElement("button"); ok.className = "cta-btn"; ok.textContent = "Aage chalo"; ok.onclick = next;
+      stage.append(grid, ok);
+    } else if (step === 13) {
+      window.vayuGalaxy.setLayout("spiral");
+      const grid = document.createElement("div"); grid.className = "ob-cards-4";
+      ["Gmail", "Mera YouTube", "Google Search", "Mera Signature"].forEach((label) => {
+        const c = document.createElement("div"); c.className = "office-glass";
+        c.style.cssText = `padding:18px 10px;text-align:center;border-color:${accent};`;
+        c.innerHTML = `<strong>${label}</strong><div style="font-size:11px;color:#8da9d4;margin-top:4px;">Not connected</div>`;
+        grid.appendChild(c);
       });
-      root.append(h, grid);
-      addBtns([{ text: "Aage chalo", onClick: next }]);
-    } else if (state.step === 11) {
-      sub.textContent = subtitle("Sirf tumhare bolne par hi kaam karunga.", "Give full system access? I will only act when you tell me.");
-      const h = document.createElement("h2");
-      h.textContent = "Step 11 · Full System Access";
-      const rem = document.createElement("label");
-      rem.className = "check-row";
-      rem.innerHTML = `<input type="checkbox" id="obRemAccess" /><span>Remember after reboot (scheduled task at logon)</span>`;
-      root.append(h, rem);
-      addBtns([
-        { text: "Not now", cls: "ghost-btn", onClick: next },
-        {
-          text: "Grant",
-          onClick: async () => {
-            const remember = Boolean(el("obRemAccess")?.checked);
-            const res = await window.vayu?.grantFullAccess?.();
-            if (res?.ok) state.send?.({ type: "bind_full_access", pipeName: res.pipeName, pipeToken: res.pipeToken });
-            if (remember) window.vayu?.setRememberAccess?.(true);
-            state.send?.({ type: "save_settings", remember_full_access: remember });
-            next();
-          },
-        },
-      ]);
-    } else if (state.step === 12) {
-      sub.textContent = subtitle("Default OFF hai — jab tak tum haan nahi kahoge, kuch record nahi hoga.", "Default OFF — nothing is recorded until you explicitly agree.");
-      const h = document.createElement("h2");
-      h.textContent = "Step 12 · Main tumhare PC use karne ke tareeke se seekhun?";
-      const yesBox = document.createElement("pre");
-      yesBox.className = "ob-pre";
-      yesBox.textContent =
-        "✓ Kya record hoga (sirf local encrypted SQLite, kabhi upload nahi):\n" +
-        "• App launches & focus time (app name, time, duration, day of week)\n" +
-        "• Task intent category & involved apps\n" +
-        "• Repeated sequences (jaise morning: Chrome → Teams → Excel)\n" +
-        "• Frequent folders, files, websites (SIRF domain)\n\n" +
-        "✗ Kabhi record NAHI hoga:\n" +
-        "• Keystrokes, screen content, private window titles (messages, emails, banking)\n" +
-        "• Message text, passwords, clipboard, full URLs ya search queries\n" +
-        "• Excluded apps (password managers, banking, incognito windows)";
-      root.append(h, yesBox);
-      addBtns([
-        {
-          text: "Nahi (OFF rakho)",
-          cls: "ghost-btn",
-          onClick: () => {
-            state.send?.({ type: "save_settings", habit_learning_enabled: false });
-            next();
-          },
-        },
-        {
-          text: "Haan, local seekho",
-          onClick: () => {
-            state.send?.({ type: "save_settings", habit_learning_enabled: true });
-            next();
-          },
-        },
-      ]);
+      const ok = document.createElement("button"); ok.className = "cta-btn"; ok.textContent = "Aage chalo"; ok.onclick = next;
+      stage.append(grid, ok);
     } else {
-      sub.textContent = subtitle("Windows start hote hi main ready milunga.", "Launch Vayu automatically when Windows starts.");
-      const h = document.createElement("h2");
-      h.textContent = "Step 13 · Start With Windows";
-      const chk = document.createElement("label");
-      chk.className = "check-row";
-      chk.innerHTML = `<input type="checkbox" id="obStartup" checked /><span>Start Vayu when I sign into Windows</span>`;
-      root.append(h, chk);
-      addBtns([
-        {
-          text: "Finish & Enter Vayu",
-          onClick: async () => {
-            await window.vayu?.setStartup?.(Boolean(el("obStartup")?.checked));
-            finish();
-          },
-        },
-      ]);
+      window.vayuGalaxy.setLayout("space");
+      stage.innerHTML = `<div class="subtitle-glow">Sab taiyaar hai.</div>`;
+      const ok = document.createElement("button"); ok.className = "cta-btn"; ok.textContent = "Space Mode kholo"; ok.onclick = next;
+      stage.appendChild(ok);
     }
+
+    root.append(top, stage, renderDots());
   }
 
-  function finish() {
-    state.active = false;
-    setFrameGlow(false);
-    el("onboardModal")?.classList.add("hidden");
-    state.send?.({ type: "save_settings", onboarding_done: true, onboarding_step: 13 });
-    state.onDone?.();
-  }
-
-  window.vayuOnboarding = {
-    start(opts) {
-      state.send = opts.send;
-      state.getCtx = opts.getCtx;
-      state.onDone = opts.onDone;
-      state.step = Math.max(1, Math.min(TOTAL_STEPS, Number(opts.startStep || 1)));
-      state.active = true;
-      el("onboardModal")?.classList.remove("hidden");
-      renderStep();
+  return {
+    start: (opts) => {
+      root = document.getElementById("onboardingOverlay");
+      if (!root) return;
+      send = opts.send; getCtx = opts.getCtx; onDone = opts.onDone;
+      step = Math.max(1, Math.min(TOTAL, Number(opts.startStep || 1)));
+      lang = getCtx().settings?.language === "en" ? "en" : "hinglish";
+      root.classList.remove("hidden");
+      render();
     },
-    onScan(scan) {
-      state.scanData = scan;
-      if (state.active && (state.step === 2 || state.step === 4)) renderStep();
+    onScan: () => { if (root && !root.classList.contains("hidden") && step === 3) render(); },
+    onBrainStatus: (msg) => {
+      const chip = document.getElementById(`ob-chip-${msg.provider}`);
+      const meta = document.getElementById(`ob-meta-${msg.provider}`);
+      if (chip) {
+        const info = formatStatusChip(msg);
+        chip.className = info.cls;
+        chip.textContent = info.text;
+      }
+      if (meta && msg.checked_at) meta.textContent = `Last checked ${msg.checked_at}`;
     },
   };
 })();

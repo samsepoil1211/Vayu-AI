@@ -14,6 +14,18 @@ import {
   normalizePitch,
 } from './audioAnalysis';
 import { buildZip, crc32 } from './zip';
+import {
+  isSubscriptionOAuthToken,
+  mapHttpError,
+  pickGeminiModels,
+  scrubSecrets,
+  validateVoiceSample,
+} from './brainConnect';
+import {
+  ONBOARDING_NARRATION,
+  isNotepadCommand,
+  isRiskyCommand,
+} from './onboardingScript';
 
 const personas = ['jarvis', 'friday', 'ultron', 'venom', 'default'].map((id) =>
   parsePersonaJson(fs.readFileSync(path.resolve('vayu/personas', `${id}.json`), 'utf8'), id),
@@ -25,11 +37,28 @@ test('loads all five persona JSON configs with voice and theme', () => {
     personas.map((p) => p.name),
     ['Jarvis', 'Friday', 'Ultron', 'Venom', 'Vayu'],
   );
+  const expectedAccents: Record<string, string> = {
+    default: '#2f7bff',
+    friday: '#1fd1b2',
+    venom: '#8b5cf6',
+    jarvis: '#f5a524',
+    ultron: '#ef3b3b',
+  };
   for (const p of personas) {
     assert.ok(p.voice.length > 0);
-    assert.ok(p.theme.accent.startsWith('#'));
+    assert.equal(p.theme.accent, expectedAccents[p.id]);
+    assert.ok(p.tagline.length > 5);
     assert.ok(p.system_prompt.length > 20);
+    assert.ok(p.style.length > 10);
+    assert.ok(p.pace.length > 3);
+    assert.ok(p.pauses.length > 5);
+    assert.ok(p.sample_lines.length >= 1);
+    assert.ok(p.recommended_voices.length >= 1);
+    assert.ok(p.confirm_notepad.length > 5);
+    assert.ok(p.helper_off_line.length > 10);
   }
+  const vayu = personas.find((p) => p.id === 'default')!;
+  assert.equal(vayu.voice, 'Aoede');
 });
 
 test('matches voice switching and Hey <persona> wake phrases in English and Hinglish', () => {
@@ -52,11 +81,14 @@ test('buildZip produces valid PK zip header and deterministic CRC32', () => {
 });
 
 test('runtime config files parse with expected adaptive canvas and tool fields', () => {
-  const appCfg = JSON.parse(fs.readFileSync(path.resolve('vayu/config/app.json'), 'utf8'));
+  const appCfgRaw = fs.readFileSync(path.resolve('vayu/config/app.json'), 'utf8');
+  const appCfg = JSON.parse(appCfgRaw);
   const toolsCfg = JSON.parse(fs.readFileSync(path.resolve('vayu/config/tools.json'), 'utf8'));
   assert.ok(appCfg.wake_word.length > 0);
   assert.ok(appCfg.canvas.budgets.low < appCfg.canvas.budgets.high);
   assert.ok(appCfg.reconnect.max_attempts >= 1);
+  assert.equal(appCfg.voice_auth.default_strictness, 0.7);
+  assert.equal(/gemini-helium|gemini-4-live|claude-sonnet-4-20250514/.test(appCfgRaw), false);
   assert.ok(Array.isArray(toolsCfg.disabled));
   assert.ok(Array.isArray(toolsCfg.require_confirmation));
 });
@@ -100,4 +132,49 @@ test('audioAnalysis computes RMS, frequency bands, pitch, easing, peaks, and wor
   assert.equal(estimateWordIndex(4, 1500, 1000), 3);
   assert.ok(estimateSpeechDurationMs('one two three four') >= 1200);
 });
+
+test('brainConnect maps errors, picks real models, rejects OAuth tokens, scrubs secrets, and validates audio', () => {
+  assert.equal(mapHttpError(400), 'Key galat hai');
+  assert.equal(mapHttpError(401), 'Key reject hui');
+  assert.equal(mapHttpError(403), 'Key reject hui');
+  assert.equal(mapHttpError(404), 'Model nahi mila');
+  assert.equal(mapHttpError(429), 'Quota khatam');
+  assert.equal(mapHttpError(0), 'Internet nahi hai');
+
+  assert.equal(isSubscriptionOAuthToken('sk-ant-oat01-abc'), true);
+  assert.equal(isSubscriptionOAuthToken('sk-ant-api03-realkey'), false);
+
+  const picked = pickGeminiModels([
+    { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-2.5-flash-native-audio-preview-12-2025', supportedGenerationMethods: ['bidiGenerateContent'] },
+  ]);
+  assert.equal(picked.textModel, 'gemini-2.5-flash');
+  assert.equal(picked.liveModel, 'gemini-2.5-flash-native-audio-preview-12-2025');
+
+  const scrubbed = scrubSecrets('bad AIzaSyFakeKey12345678901234567890 and sk-ant-api03-secretvalue?key=abc');
+  assert.equal(scrubbed.includes('AIza'), false);
+  assert.equal(scrubbed.includes('sk-ant-api03'), false);
+  assert.equal(scrubbed.includes('key=abc'), false);
+
+  assert.equal(validateVoiceSample(new Float32Array(2048)).ok, false);
+  const clipped = new Float32Array(2048).fill(0.99);
+  assert.equal(validateVoiceSample(clipped).ok, false);
+  const speech = new Float32Array(2048);
+  for (let i = 0; i < speech.length; i++) speech[i] = 0.2 * Math.sin(i * 0.1);
+  assert.equal(validateVoiceSample(speech).ok, true);
+});
+
+test('onboarding narration has 13 Devanagari+Latin Hinglish beats and command classifiers work', () => {
+  assert.equal(ONBOARDING_NARRATION.length, 13);
+  assert.ok(/[\u0900-\u097F]/.test(ONBOARDING_NARRATION[0].hi));
+  assert.ok(ONBOARDING_NARRATION[0].hi.includes('Vayu'));
+  assert.equal(isNotepadCommand('Notepad kholo'), true);
+  assert.equal(isNotepadCommand('please open notepad'), true);
+  assert.equal(isNotepadCommand('what time is it'), false);
+  assert.equal(isRiskyCommand('delete my files'), true);
+  assert.equal(isRiskyCommand('read private file'), true);
+  assert.equal(isRiskyCommand('Notepad kholo'), false);
+});
+
+
 
